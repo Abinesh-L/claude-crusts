@@ -47,8 +47,12 @@ describe('aggregateStatus', () => {
 describe('runDoctor (smoke)', () => {
   const report = runDoctor();
 
-  test('returns the expected ten checks', () => {
-    expect(report.checks.length).toBe(10);
+  test('returns the expected eleven checks', () => {
+    expect(report.checks.length).toBe(11);
+  });
+
+  test('includes the compact assist check', () => {
+    expect(report.checks.some((c) => c.name === 'Compact assist')).toBe(true);
   });
 
   test('includes the transcript retention check', () => {

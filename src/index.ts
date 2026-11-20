@@ -35,6 +35,15 @@ import {
 import { runAutoInject, readInjectionLog } from './auto-inject.ts';
 import type { InjectionLogEntry } from './auto-inject.ts';
 import {
+  enableCompactAssist,
+  disableCompactAssist,
+  compactAssistStatus,
+  readCompactAssistLog,
+  describeLogEntry,
+  runCompactPrepare,
+  runCompactInstructions,
+} from './compact-assist.ts';
+import {
   installStatusline,
   uninstallStatusline,
   statuslineStatus,
@@ -626,6 +635,58 @@ program
   .description('Internal: hook target for UserPromptSubmit (reads JSON on stdin, emits additionalContext when threshold crossed)')
   .action(async () => {
     await runAutoInject();
+  });
+
+const compactAssistCmd = hooksCmd
+  .command('compact')
+  .description('Manage compact assist: automatic compactions that follow instructions Claude writes for them');
+
+compactAssistCmd
+  .command('enable')
+  .description('Install the hooks that ask Claude for compaction instructions near the auto-compact point and pass them to the compaction')
+  .action(() => enableCompactAssist());
+
+compactAssistCmd
+  .command('disable')
+  .description('Remove the compact assist hooks from Claude Code settings')
+  .action(() => disableCompactAssist());
+
+compactAssistCmd
+  .command('status')
+  .description('Show whether compact assist is installed and enabled, the auto-compact window, and its last activity')
+  .action(() => compactAssistStatus());
+
+compactAssistCmd
+  .command('log')
+  .description('Show what compact assist did (newest first) from ~/.claude-crusts/compact-assist.log')
+  .option('--limit <n>', 'Only show the N most recent entries', '20')
+  .action((options: { limit: string }, cmd: Command) => {
+    const globals = cmd.optsWithGlobals();
+    const limit = parseInt(options.limit, 10);
+    const entries = readCompactAssistLog(Number.isFinite(limit) && limit > 0 ? limit : undefined);
+    if (globals.json) {
+      console.log(JSON.stringify(entries, null, 2));
+      return;
+    }
+    if (entries.length === 0) {
+      console.log(chalk.dim('  No compact assist activity yet.'));
+      return;
+    }
+    for (const entry of entries) console.log(`  ${describeLogEntry(entry)}`);
+  });
+
+program
+  .command('compact-prepare', { hidden: true })
+  .description('Internal: hook target for UserPromptSubmit and PostToolBatch (asks Claude for compaction instructions near the auto-compact point)')
+  .action(async () => {
+    await runCompactPrepare();
+  });
+
+program
+  .command('compact-instructions', { hidden: true })
+  .description('Internal: hook target for PreCompact (prints the instructions for the compaction summary)')
+  .action(async () => {
+    await runCompactInstructions();
   });
 
 const statuslineCmd = program

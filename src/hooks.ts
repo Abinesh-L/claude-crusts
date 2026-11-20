@@ -35,7 +35,7 @@ import { compareVersions } from './built-in-tools.ts';
 import type { ContextHealth, CrustsBreakdown } from './types.ts';
 
 /** Path to Claude Code's global settings */
-const CLAUDE_SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
+export const CLAUDE_SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 
 /** The exact command string we install for the after-response status hook */
 export const HOOK_COMMAND = 'claude-crusts status --hook';
@@ -252,7 +252,7 @@ function groupHasCommand(group: unknown, command: string): boolean {
  * @param command - The command string to look for
  * @returns True when found
  */
-function hasCommandHook(settings: Record<string, unknown>, event: string, command: string): boolean {
+export function hasCommandHook(settings: Record<string, unknown>, event: string, command: string): boolean {
   return eventGroups(settings, event).some((group) => groupHasCommand(group, command));
 }
 
@@ -269,7 +269,7 @@ function hasCommandHook(settings: Record<string, unknown>, event: string, comman
  * @param group - The group to append
  * @returns 'added', 'present', or a description of the malformed value
  */
-function addCommandHook(
+export function addCommandHook(
   settings: Record<string, unknown>,
   event: string,
   command: string,
@@ -303,7 +303,7 @@ function addCommandHook(
  * @param command - The exact command to remove
  * @returns How many hooks were removed
  */
-function removeCommandHooks(settings: Record<string, unknown>, event: string, command: string): number {
+export function removeCommandHooks(settings: Record<string, unknown>, event: string, command: string): number {
   const hooks = settings.hooks;
   if (!isPlainObject(hooks)) return 0;
   const groups = hooks[event];
@@ -374,15 +374,40 @@ export const STATUS_HOOK_SINCE = '0.8.2';
  * @returns null when it works, else what is wrong and how to fix it
  */
 export function statusHookCommandProblem(): string | null {
+  return hookCommandProblem(STATUS_HOOK_SINCE, 'status --hook', 'claude-crusts hooks enable');
+}
+
+/**
+ * Whether a hook command of crusts works on this machine: `claude-crusts`
+ * is on PATH (Claude Code runs hooks by name, through the shell) and is new
+ * enough to know the command.
+ *
+ * @param since - First claude-crusts version that has the command
+ * @param needs - What the hook runs, without the program name (`status --hook`)
+ * @param rerun - The command to run again once the problem is fixed
+ * @returns null when it works, else what is wrong and how to fix it
+ */
+export function hookCommandProblem(since: string, needs: string, rerun: string): string | null {
   const run = spawnSync('claude-crusts --version', { shell: true, encoding: 'utf-8', timeout: 15_000, windowsHide: true });
   const version = /(\d+\.\d+\.\d+)/.exec(run.stdout ?? '')?.[1];
   if (run.status !== 0 || !version) {
-    return 'claude-crusts is not on your PATH, and Claude Code runs the hook by that name. Install it with `npm install -g claude-crusts`, then run `claude-crusts hooks enable` again.';
+    return `claude-crusts is not on your PATH, and Claude Code runs the hook by that name. Install it with \`npm install -g claude-crusts\`, then run \`${rerun}\` again.`;
   }
-  if (compareVersions(version, STATUS_HOOK_SINCE) < 0) {
-    return `The claude-crusts on your PATH is ${version}, which does not accept \`status --hook\`. Update it with \`npm install -g claude-crusts@latest\`, then run \`claude-crusts hooks enable\` again.`;
+  if (compareVersions(version, since) < 0) {
+    return `The claude-crusts on your PATH is ${version}, which does not accept \`${needs}\`. Update it with \`npm install -g claude-crusts@latest\`, then run \`${rerun}\` again.`;
   }
   return null;
+}
+
+/**
+ * The Claude Code version on PATH, from `claude --version`.
+ *
+ * @returns The version (`2.1.329`), or undefined when `claude` cannot be run
+ */
+export function claudeCodeVersionOnPath(): string | undefined {
+  const run = spawnSync('claude --version', { shell: true, encoding: 'utf-8', timeout: 15_000, windowsHide: true });
+  if (run.status !== 0) return undefined;
+  return /(\d+\.\d+\.\d+)/.exec(run.stdout ?? '')?.[1];
 }
 
 /**
@@ -583,10 +608,13 @@ export function parseHookPayload(raw: string): StatusHookPayload | null {
  * then paused and destroyed: an open pipe left in flowing mode keeps the
  * process alive after the deadline (Node 22 and Bun 1.4 both). Never rejects.
  *
+ * The type parameter names the payload of the event the caller runs on; the
+ * fields are whatever Claude Code sent and are not checked here.
+ *
  * @param timeoutMs - Deadline for the payload (default HOOK_STDIN_TIMEOUT_MS)
  * @returns The payload, or null
  */
-export function readHookPayload(timeoutMs: number = HOOK_STDIN_TIMEOUT_MS): Promise<StatusHookPayload | null> {
+export function readHookPayload<T = StatusHookPayload>(timeoutMs: number = HOOK_STDIN_TIMEOUT_MS): Promise<T | null> {
   return new Promise((resolve) => {
     let stdin: NodeJS.ReadStream;
     try {
@@ -617,7 +645,7 @@ export function readHookPayload(timeoutMs: number = HOOK_STDIN_TIMEOUT_MS): Prom
         stdin.pause();
         stdin.destroy();
       } catch { /* already closed */ }
-      resolve(parseHookPayload(Buffer.concat(chunks).toString('utf-8')));
+      resolve(parseHookPayload(Buffer.concat(chunks).toString('utf-8')) as T | null);
     };
     const timer = setTimeout(finish, timeoutMs);
     stdin.on('data', onData);

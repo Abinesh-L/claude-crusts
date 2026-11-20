@@ -12,7 +12,9 @@
  * `UserPromptSubmit` hook response: `additionalContext` that Claude Code
  * adds to what Claude sees (a specific `/compact focus` recommendation
  * tuned to THIS session's actual waste), and a `systemMessage` notice shown
- * to the person.
+ * to the person. While compact assist is enabled (compact-assist.ts) the
+ * advisory is not sent: the compaction is then automatic and guided, and
+ * there is no command for the person to run.
  *
  * The hook is fire-and-forget: on any error, it exits silently with
  * code 0 so a bug in crusts never blocks the user's prompt.
@@ -24,7 +26,7 @@ import { parseSession, collectObservedMcpServers } from './scanner.ts';
 import { gatherConfigData, sessionProjectPath } from './analyzer.ts';
 import { classifySession, nonHumanPromptKind } from './classifier.ts';
 import { detectWaste, compactTargets } from './waste-detector.ts';
-import { loadAutoInjectConfig, loadAutocompactBufferTokens, recordInjection } from './config.ts';
+import { loadAutoInjectConfig, loadAutocompactBufferTokens, loadCompactAssistConfig, recordInjection } from './config.ts';
 import { autocompactTrigger, AUTOCOMPACT_BUFFER_TOKENS } from './model-context.ts';
 import { CRUSTS_DIR } from './calibrator.ts';
 import { recordSessionSummary } from './session-summary.ts';
@@ -448,7 +450,10 @@ export async function runAutoInject(): Promise<void> {
     const bufferTokens = loadAutocompactBufferTokens();
     const decision = shouldInject(breakdown, config, sessionId, Date.now(), bufferTokens);
     let advisoryAt: string | undefined;
-    if (decision.inject) {
+    // With compact assist on (compact-assist.ts) the compaction is automatic
+    // and takes its instructions from Claude, so there is no command to ask
+    // the person to run. The session summary below is still kept.
+    if (decision.inject && !loadCompactAssistConfig().enabled) {
       const waste = detectWaste(messages, breakdown, configData);
       const text = buildInjectionText(breakdown, waste, decision.usagePercent);
       const top = compactTargets(waste);

@@ -1,0 +1,1320 @@
+/**
+ * Guided auto-compaction ("compact assist").
+ *
+ * Claude Code compacts a conversation by itself when it reaches the
+ * auto-compact window, with a fixed summary prompt that knows nothing about
+ * the conversation. Two documented hook behaviours let that automatic pass
+ * take instructions written for the conversation, with nothing typed:
+ *
+ *   - A `PreCompact` hook's stdout becomes "instructions for the compaction
+ *     summary" (Claude Code hooks reference), for automatic compactions as
+ *     well as `/compact`. Claude Code cuts it at 10,000 characters per hook.
+ *   - `UserPromptSubmit` and `PostToolBatch` hooks can add context for Claude
+ *     (`hookSpecificOutput.additionalContext`); PostToolBatch runs in the
+ *     middle of a turn, once after each batch of tool calls.
+ *
+ * crusts uses them in two steps (the design is crusts' own):
+ *
+ *   1. `claude-crusts compact-prepare` (UserPromptSubmit, PostToolBatch).
+ *      Ahead of the compaction it asks Claude to write a
+ *      `<compact-instructions id="...">` block in its next message: what the
+ *      summary must keep and what it may drop. The id is new for every
+ *      request, so a block from an earlier window, a quoted example or text
+ *      read from a file can never stand in for it.
+ *   2. `claude-crusts compact-instructions` (PreCompact). It prints the
+ *      newest block Claude wrote for this window. Without one (the window
+ *      jumped past the request points in one step, or Claude did not write
+ *      it) it prints instructions computed from the transcript instead.
+ *
+ * When the instructions are asked for. Claude Code can write the summary
+ * ahead of time, in the background (`precomputeCompactionEnabled`; a
+ * compaction boundary then carries `precomputed: true`, seen on a real
+ * 2.1.300 transcript), and it runs the PreCompact hooks when that background
+ * work starts, not when the summary is swapped in. As read in the installed
+ * 2.1.329, the background summary starts when the window reaches the
+ * auto-compact window less 20,000 tokens of output headroom, less a share of
+ * that which Anthropic sets from its servers (0.2 in the code, 0.15 in the
+ * flags cached on the machine this was written on), and only for windows of
+ * 200,000 tokens or more. Whether it runs at all is a server-side switch.
+ * So Claude is asked at two points: before the earliest start of a
+ * background summary (the early point, windows of 200K and up), and again
+ * near the trigger when nothing has asked for the instructions since and
+ * the window has grown (the late point, the only one for smaller windows).
+ *
+ * When Claude Code compacts stays its own decision (`/autocompact`, the
+ * `autoCompactWindow` setting). crusts never runs `/compact`, never blocks a
+ * compaction and never edits those settings.
+ *
+ * Both commands swallow every error and exit 0: on PostToolBatch an exit
+ * code of 2 would stop Claude's agentic loop, and on PreCompact it would
+ * block the compaction.
+ */
+
+import { randomBytes } from 'crypto';
+import {
+  appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, statSync, unlinkSync,
+} from 'fs';
+import { basename, dirname, join } from 'path';
+import chalk from 'chalk';
+import { parseSession, collectObservedMcpServers, readCompactionSettings, readSettingsModels } from './scanner.ts';
+import { gatherConfigData, sessionProjectPath } from './analyzer.ts';
+import { classifySession } from './classifier.ts';
+import { detectWaste, compactTargets } from './waste-detector.ts';
+import {
+  loadCompactAssistConfig, loadAutocompactBufferTokens, loadConfig, saveConfig, writeFileAtomic,
+  crustsCompactDir, crustsCompactLogPath,
+} from './config.ts';
+import type { CompactAssistConfig } from './config.ts';
+import {
+  effectiveInput, isZeroedUsageCopy, resolveCompactionModel, resolveContextLimitWithSignal, tokenizerFactor,
+} from './model-context.ts';
+import type { UsageLike } from './model-context.ts';
+import { formatTokens, promptSkipReason } from './auto-inject.ts';
+import {
+  CLAUDE_SETTINGS_PATH, addCommandHook, claudeCodeVersionOnPath, hasCommandHook, hookCommandProblem,
+  readHookPayload, readSettingsForEdit, removeCommandHooks, reportUnreadable, writeSettings,
+} from './hooks.ts';
+import { compareVersions } from './built-in-tools.ts';
+import type { CompactionSettings, SessionMessage, WasteItem } from './types.ts';
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/** The command installed on UserPromptSubmit and PostToolBatch */
+export const PREPARE_COMMAND = 'claude-crusts compact-prepare';
+
+/** The command installed on PreCompact */
+export const INSTRUCTIONS_COMMAND = 'claude-crusts compact-instructions';
+
+/** First claude-crusts version that has both commands */
+export const COMPACT_ASSIST_SINCE = '0.8.3';
+
+/**
+ * First Claude Code version on which an event name it does not know is safe
+ * to write into settings.json. Its changelog for 2.1.101: "an unrecognized
+ * hook event name in settings.json no longer causes the entire file to be
+ * ignored". The changelog does not say which version added PostToolBatch, so
+ * the mid-turn hook is installed only from this version on: where the event
+ * exists it runs, and where it does not the entry is skipped harmlessly.
+ */
+export const UNKNOWN_HOOK_EVENTS_SAFE_SINCE = '2.1.101';
+
+/** The tag Claude writes its instructions in */
+export const BLOCK_TAG = 'compact-instructions';
+
+/** The line the request shows inside the block; a block that still holds it was not filled in */
+export const BLOCK_PLACEHOLDER = '(your instructions for the summary go here)';
+
+/**
+ * Longest block passed on, in characters. Claude Code cuts a PreCompact
+ * hook's output at 10,000; this leaves room for the heading line.
+ */
+export const MAX_BLOCK_CHARS = 6_000;
+
+/** A block shorter than this says nothing useful and is ignored */
+const MIN_BLOCK_CHARS = 40;
+
+/** The shape of a block id (see `newBlockId`); anything else in a state file is not one */
+const BLOCK_ID = /^[a-f0-9]{6,32}$/;
+
+/** How many times Claude is asked per window when no block appears */
+export const MAX_NUDGES_PER_WINDOW = 3;
+
+/**
+ * How long a request waits before it is repeated when the transcript does not
+ * show whether Claude has replied since (records without a timestamp). With
+ * timestamps the request is repeated as soon as a reply came without the block.
+ */
+export const RENUDGE_GAP_MS = 2 * 60 * 1000;
+
+/**
+ * A window this much smaller than it was at the last request is a new one
+ * (compacted, cleared or rewound), and gets a new block id. A compaction
+ * boundary written since the first request says the same more directly; the
+ * ratio covers a boundary that is no longer in the part of the file read.
+ */
+const NEW_WINDOW_RATIO = 0.8;
+
+/**
+ * Smallest auto-compact window for which Claude Code prepares a summary in
+ * the background (read in the installed 2.1.329; its settings schema calls
+ * it the billing boundary).
+ */
+export const BACKGROUND_SUMMARY_MIN_WINDOW = 200_000;
+
+/** Output headroom Claude Code takes off the window before it places the background summary's start */
+const BACKGROUND_OUTPUT_HEADROOM_TOKENS = 20_000;
+
+/**
+ * Largest share of the window (less the output headroom) before its end at
+ * which a background summary has been seen to start: the code's own default
+ * in 2.1.329. Anthropic can set another value from its servers.
+ */
+export const BACKGROUND_SUMMARY_SHARE = 0.2;
+
+/** First read from the end of the transcript, in bytes; grows four-fold */
+const TAIL_CHUNK_BYTES = 256 * 1024;
+
+/** How far back the newest response's usage is looked for */
+const TAIL_MAX_BYTES = 16 * 1024 * 1024;
+
+/** How far back a block is looked for by the prepare hook, which runs after every tool batch */
+const BLOCK_SEARCH_MAX_BYTES = 4 * 1024 * 1024;
+
+/** Tokens counted for an image or document in a tool result, whose bytes say little about its size in tokens */
+const MEDIA_BLOCK_TOKENS = 1_600;
+
+/** Days a session's state file is kept after its last change */
+const STATE_KEPT_DAYS = 30;
+
+/** Seconds Claude Code allows the prepare hook; it normally takes about a tenth of one */
+const PREPARE_TIMEOUT_SECONDS = 10;
+
+/** Seconds Claude Code allows the PreCompact hook, which parses the whole transcript */
+const INSTRUCTIONS_TIMEOUT_SECONDS = 60;
+
+// ---------------------------------------------------------------------------
+// Hook payloads
+// ---------------------------------------------------------------------------
+
+/** The fields of Claude Code's hook payloads that compact assist reads. */
+export interface CompactHookPayload {
+  hook_event_name?: string;
+  session_id?: string;
+  transcript_path?: string;
+  cwd?: string;
+  /** Set when the hook runs inside a subagent, whose window is not this conversation's */
+  agent_id?: string;
+  /** UserPromptSubmit: the submitted prompt */
+  prompt?: string;
+  /** PostToolBatch: the batch's calls; `tool_response` is what the model receives */
+  tool_calls?: unknown;
+  /** PreCompact: `manual` (/compact) or `auto` */
+  trigger?: string;
+  /** PreCompact: what the person passed to /compact, null without it and for `auto` */
+  custom_instructions?: string | null;
+}
+
+/**
+ * The session a payload belongs to, as a safe file name.
+ *
+ * @param payload - Hook payload
+ * @param transcriptPath - The session's transcript
+ * @returns The session id with anything but letters, digits, `-` and `_` removed
+ */
+function sessionIdOf(payload: CompactHookPayload, transcriptPath: string): string {
+  const raw = typeof payload.session_id === 'string' && payload.session_id
+    ? payload.session_id
+    : basename(transcriptPath).replace(/\.jsonl$/, '');
+  return raw.replace(/[^A-Za-z0-9_-]/g, '') || 'session';
+}
+
+// ---------------------------------------------------------------------------
+// Per-session state
+// ---------------------------------------------------------------------------
+
+/** What compact assist remembers about one session's current window. */
+export interface PrepareState {
+  /** The block id of the latest request */
+  id: string;
+  /** The id of the request before it, whose block still serves until the new one is written */
+  previousId?: string;
+  /** When this window's first request was sent (ISO) */
+  issuedAt: string;
+  /** Largest window size measured at a request, in tokens */
+  tokens: number;
+  /** Times the latest request was sent */
+  nudges: number;
+  /** When the latest request was last sent (ISO) */
+  lastNudgeAt: string;
+  /** When the prepare hook first saw the latest request's block in the transcript (ISO) */
+  blockSeenAt?: string;
+  /** The window size at that moment, in tokens */
+  blockTokens?: number;
+  /** When Claude was asked to write the block again near the trigger (ISO) */
+  refreshAskedAt?: string;
+  /** When a compaction, or a background summary, last asked for its instructions in this window (ISO) */
+  usedAt?: string;
+}
+
+/**
+ * Path of a session's state file.
+ *
+ * @param sessionId - Sanitised session id
+ * @returns `<crusts dir>/compact/<session>.json`
+ */
+function statePath(sessionId: string): string {
+  return join(crustsCompactDir(), `${sessionId}.json`);
+}
+
+/**
+ * Load a session's state.
+ *
+ * @param sessionId - Sanitised session id
+ * @returns The state, or null when there is none or the file is not valid
+ */
+export function loadPrepareState(sessionId: string): PrepareState | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(statePath(sessionId), 'utf-8'));
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const o = parsed as Record<string, unknown>;
+    if (typeof o.id !== 'string' || !BLOCK_ID.test(o.id)) return null;
+    if (typeof o.issuedAt !== 'string' || typeof o.lastNudgeAt !== 'string') return null;
+    if (typeof o.tokens !== 'number' || typeof o.nudges !== 'number') return null;
+    return {
+      id: o.id,
+      ...(typeof o.previousId === 'string' && BLOCK_ID.test(o.previousId) ? { previousId: o.previousId } : {}),
+      issuedAt: o.issuedAt,
+      tokens: o.tokens,
+      nudges: o.nudges,
+      lastNudgeAt: o.lastNudgeAt,
+      ...(typeof o.blockSeenAt === 'string' ? { blockSeenAt: o.blockSeenAt } : {}),
+      ...(typeof o.blockTokens === 'number' ? { blockTokens: o.blockTokens } : {}),
+      ...(typeof o.refreshAskedAt === 'string' ? { refreshAskedAt: o.refreshAskedAt } : {}),
+      ...(typeof o.usedAt === 'string' ? { usedAt: o.usedAt } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Write or remove a session's state. Starting a window (the first request)
+ * also removes state files not touched for STATE_KEPT_DAYS.
+ *
+ * @param sessionId - Sanitised session id
+ * @param state - The state to keep, or null to remove it
+ */
+export function savePrepareState(sessionId: string, state: PrepareState | null): void {
+  const path = statePath(sessionId);
+  if (state === null) {
+    try { unlinkSync(path); } catch { /* nothing to remove */ }
+    return;
+  }
+  writeFileAtomic(path, JSON.stringify(state, null, 2) + '\n');
+  if (state.nudges === 1) pruneStateFiles();
+}
+
+/** Remove state files whose last change is older than STATE_KEPT_DAYS. Best effort. */
+function pruneStateFiles(): void {
+  try {
+    const dir = crustsCompactDir();
+    const cutoff = Date.now() - STATE_KEPT_DAYS * 24 * 60 * 60 * 1000;
+    for (const name of readdirSync(dir)) {
+      if (!name.endsWith('.json')) continue;
+      const file = join(dir, name);
+      try {
+        if (statSync(file).mtimeMs < cutoff) unlinkSync(file);
+      } catch { /* another process got there first */ }
+    }
+  } catch { /* the folder is gone or unreadable */ }
+}
+
+// ---------------------------------------------------------------------------
+// Log
+// ---------------------------------------------------------------------------
+
+/** One line of `compact-assist.log`. */
+export interface CompactAssistLogEntry {
+  ts: string;
+  sessionId: string;
+  /** `nudge`: Claude was asked for a block; `instructions`: a compaction asked for its instructions */
+  event: 'nudge' | 'instructions';
+  /** nudge: the hook event it rode on; instructions: `manual` or `auto` */
+  trigger: string;
+  /**
+   * instructions only: `model` (Claude's block was passed on), `computed`
+   * (built from the transcript), `user` (the person gave /compact their own,
+   * so nothing was added)
+   */
+  source?: 'model' | 'computed' | 'user';
+  /** The window size measured at that moment, in tokens (absent when the transcript's end gave none) */
+  tokens?: number;
+  /** instructions: characters printed */
+  chars?: number;
+}
+
+/**
+ * Append one entry to the log. Never throws: the log is an audit trail, and
+ * a full disk must not cost a compaction its instructions.
+ *
+ * @param entry - The entry to record
+ */
+export function appendCompactAssistLog(entry: CompactAssistLogEntry): void {
+  try {
+    const path = crustsCompactLogPath();
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, JSON.stringify(entry) + '\n', 'utf-8');
+  } catch { /* best effort */ }
+}
+
+/**
+ * Read the log, newest entry first. Lines that do not parse are skipped.
+ *
+ * @param limit - Return only the newest N entries
+ * @returns The entries; empty when there is no log yet
+ */
+export function readCompactAssistLog(limit?: number): CompactAssistLogEntry[] {
+  let content: string;
+  try {
+    content = readFileSync(crustsCompactLogPath(), 'utf-8');
+  } catch {
+    return [];
+  }
+  const entries: CompactAssistLogEntry[] = [];
+  for (const line of content.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (typeof parsed !== 'object' || parsed === null) continue;
+      const o = parsed as Record<string, unknown>;
+      if (typeof o.ts !== 'string' || typeof o.sessionId !== 'string' || typeof o.trigger !== 'string') continue;
+      if (o.event !== 'nudge' && o.event !== 'instructions') continue;
+      entries.push(parsed as CompactAssistLogEntry);
+    } catch { /* a torn or foreign line */ }
+  }
+  entries.reverse();
+  return limit !== undefined ? entries.slice(0, limit) : entries;
+}
+
+// ---------------------------------------------------------------------------
+// The instruction block
+// ---------------------------------------------------------------------------
+
+/**
+ * Take the instruction block with a given id out of a piece of text.
+ *
+ * The newest complete block wins. A block that is too short to say
+ * anything, or that still holds the request's placeholder line, is ignored.
+ *
+ * @param text - Text of one assistant text block
+ * @param id - The id issued for this window
+ * @returns The block's content, trimmed, or null
+ */
+export function extractInstructionBlock(text: string, id: string): string | null {
+  const open = `<${BLOCK_TAG} id="${id}">`;
+  const close = `</${BLOCK_TAG}>`;
+  for (let start = text.lastIndexOf(open); start >= 0; start = start > 0 ? text.lastIndexOf(open, start - 1) : -1) {
+    const end = text.indexOf(close, start + open.length);
+    if (end < 0) continue;
+    const body = text.slice(start + open.length, end).trim();
+    if (body.length >= MIN_BLOCK_CHARS && !body.includes(BLOCK_PLACEHOLDER)) return body;
+  }
+  return null;
+}
+
+/**
+ * The text blocks of an assistant record, newest first.
+ *
+ * @param content - `message.content` of an assistant record
+ * @returns The text of each text block
+ */
+function assistantTexts(content: unknown): string[] {
+  if (typeof content === 'string') return [content];
+  if (!Array.isArray(content)) return [];
+  const texts: string[] = [];
+  for (let i = content.length - 1; i >= 0; i--) {
+    const block = content[i] as { type?: unknown; text?: unknown } | null;
+    if (block && block.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+  }
+  return texts;
+}
+
+/**
+ * Find the instruction block Claude wrote for the current window.
+ *
+ * Only text Claude itself wrote in the main conversation counts, searched
+ * newest first and no further back than the newest compaction boundary:
+ * what came before it was summarised away with its window. The messages
+ * come from `parseSession`, which leaves out records the conversation
+ * rewound past.
+ *
+ * @param messages - Parsed session messages
+ * @param id - The id issued for this window
+ * @returns The block's content, or null
+ */
+export function findInstructionBlock(messages: SessionMessage[], id: string): string | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i]!;
+    if (message.type === 'system' && message.subtype === 'compact_boundary') return null;
+    if (message.type !== 'assistant' || message.isSidechain === true) continue;
+    for (const text of assistantTexts(message.message?.content)) {
+      const block = extractInstructionBlock(text, id);
+      if (block !== null) return block;
+    }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Reading the end of the transcript
+// ---------------------------------------------------------------------------
+
+/** What the prepare hook reads from the end of a transcript. */
+export interface TranscriptTail {
+  /**
+   * Effective input plus output of the newest real response in the main
+   * conversation: about what the next request carries before anything new
+   */
+  liveTokens: number;
+  /** Model of that response */
+  modelId: string | undefined;
+  /** Claude Code version that wrote it */
+  version: string | undefined;
+  /** Its usage record */
+  usage: UsageLike;
+  /** When it was written (ISO), when the record says */
+  respondedAt: string | undefined;
+  /** The instruction block with the wanted id, when the part read holds one */
+  block: string | null;
+  /** A compaction boundary newer than `compactedSince` is in the part read */
+  compacted: boolean;
+}
+
+/** What `readTranscriptTail` looks for besides the newest usage. */
+export interface TailSearch {
+  /** Id of the instruction block to look for */
+  blockId?: string;
+  /** Look for a compaction boundary written after this time (ISO) */
+  compactedSince?: string;
+}
+
+/**
+ * Read the newest response's usage, and optionally an instruction block and
+ * a recent compaction boundary, from the end of a transcript without
+ * parsing the file.
+ *
+ * The transcript can be hundreds of megabytes and this runs after every
+ * tool batch, so only its end is read: 256 KB first, four times more while
+ * the usage is not found (up to 16 MB), and while a wanted block or
+ * boundary is not settled (up to 4 MB). Lines are tested as text before any
+ * is parsed. Sidechain records, synthetic responses and the zeroed usage
+ * copies of continuation files describe no request of this conversation and
+ * are passed over. The newest boundary in the part read settles the
+ * boundary question either way: records are in time order.
+ *
+ * @param path - Transcript path
+ * @param search - The block and the boundary to look for, when wanted
+ * @returns The reading, or null when the part read holds no usable response
+ */
+export function readTranscriptTail(path: string, search: TailSearch = {}): TranscriptTail | null {
+  let fd: number | null = null;
+  try {
+    const size = statSync(path).size;
+    fd = openSync(path, 'r');
+    const { blockId, compactedSince } = search;
+    // In the file the block's quotes are JSON-escaped.
+    const needle = blockId ? `${BLOCK_TAG} id=\\"${blockId}\\"` : null;
+    for (let window = TAIL_CHUNK_BYTES; ; window *= 4) {
+      const length = Math.min(window, size, TAIL_MAX_BYTES);
+      const start = size - length;
+      const buffer = Buffer.alloc(length);
+      const bytesRead = readSync(fd, buffer, 0, length, start);
+      const lines = buffer.subarray(0, bytesRead).toString('utf8').split('\n');
+      // The part read starts mid-line unless it starts the file.
+      if (start > 0) lines.shift();
+
+      let found: Omit<TranscriptTail, 'block' | 'compacted'> | null = null;
+      let block: string | null = null;
+      /** null until the newest boundary in the part read has been judged */
+      let compacted: boolean | null = compactedSince === undefined ? false : null;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (found !== null && (needle === null || block !== null) && compacted !== null) break;
+        const line = lines[i]!;
+        const wantsUsage = found === null && line.includes('"type":"assistant"');
+        const wantsBlock = needle !== null && block === null && line.includes(needle);
+        const wantsBoundary = compacted === null && line.includes('"compact_boundary"');
+        if (!wantsUsage && !wantsBlock && !wantsBoundary) continue;
+        let record: Record<string, unknown>;
+        try {
+          record = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          continue; // a line still being written
+        }
+        if (record.isSidechain === true) continue;
+        if (wantsBoundary && record.type === 'system' && record.subtype === 'compact_boundary') {
+          compacted = typeof record.timestamp === 'string' && record.timestamp > compactedSince!;
+          continue;
+        }
+        if (record.type !== 'assistant') continue;
+        const message = record.message as { model?: unknown; usage?: UsageLike; content?: unknown } | undefined;
+        if (wantsBlock && blockId) {
+          for (const text of assistantTexts(message?.content)) {
+            block = extractInstructionBlock(text, blockId);
+            if (block !== null) break;
+          }
+        }
+        if (wantsUsage && message?.usage && message.model !== '<synthetic>' && !isZeroedUsageCopy(message.usage)) {
+          const input = effectiveInput(message.usage);
+          if (input > 0) {
+            const output = message.usage.output_tokens;
+            found = {
+              liveTokens: input + (typeof output === 'number' && Number.isFinite(output) && output > 0 ? output : 0),
+              modelId: typeof message.model === 'string' ? message.model : undefined,
+              version: typeof record.version === 'string' ? record.version : undefined,
+              usage: message.usage,
+              respondedAt: typeof record.timestamp === 'string' ? record.timestamp : undefined,
+            };
+          }
+        }
+      }
+
+      const atLimit = start === 0 || length >= TAIL_MAX_BYTES;
+      const searchSettled = ((needle === null || block !== null) && compacted !== null) || length >= BLOCK_SEARCH_MAX_BYTES;
+      if (found !== null && (searchSettled || atLimit)) return { ...found, block, compacted: compacted === true };
+      if (atLimit) return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* a read-only handle */ }
+    }
+  }
+}
+
+/**
+ * Estimate the tokens a batch of tool results adds to the window.
+ *
+ * PostToolBatch runs after the tools and before the next request, so the
+ * newest usage record does not include their results yet. Text is counted
+ * by characters with the model's tokenizer factor; images and documents get
+ * a flat figure, since their bytes are not their size in tokens.
+ *
+ * @param toolCalls - The payload's `tool_calls`
+ * @param modelId - Model of the conversation
+ * @returns Estimated tokens; 0 when the payload carries no calls
+ */
+export function batchResultTokens(toolCalls: unknown, modelId: string | undefined): number {
+  if (!Array.isArray(toolCalls)) return 0;
+  let chars = 0;
+  let media = 0;
+  for (const call of toolCalls) {
+    const response = (call as { tool_response?: unknown } | null)?.tool_response;
+    if (typeof response === 'string') {
+      chars += response.length;
+    } else if (Array.isArray(response)) {
+      for (const block of response) {
+        const b = block as { type?: unknown; text?: unknown } | null;
+        if (b && (b.type === 'image' || b.type === 'document')) media++;
+        else if (b && typeof b.text === 'string') chars += b.text.length;
+        else chars += safeJsonLength(block);
+      }
+    } else if (response !== undefined && response !== null) {
+      chars += safeJsonLength(response);
+    }
+  }
+  return Math.ceil((chars / 4) * tokenizerFactor(modelId)) + media * MEDIA_BLOCK_TOKENS;
+}
+
+/**
+ * Length of a value's JSON text.
+ *
+ * @param value - Any value
+ * @returns The length, or 0 when it cannot be serialised
+ */
+function safeJsonLength(value: unknown): number {
+  try {
+    return JSON.stringify(value)?.length ?? 0;
+  } catch {
+    return 0;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// When to ask
+// ---------------------------------------------------------------------------
+
+/** Where a window stands against Claude Code's auto-compaction. */
+export interface PrepareGate {
+  /** Token level at which Claude Code compacts */
+  trigger: number;
+  /**
+   * Token level from which Claude is first asked when Claude Code may start
+   * a summary in the background before the trigger; null when it cannot
+   * (a window under BACKGROUND_SUMMARY_MIN_WINDOW) or the point would not
+   * come before `lateGate`
+   */
+  earlyGate: number | null;
+  /** Token level, near the trigger, from which Claude is asked (again) */
+  lateGate: number;
+  /** Growth since the first block, in tokens, from which a new one is worth asking for */
+  refreshGrowth: number;
+}
+
+/**
+ * Work out the auto-compaction trigger for a window and the points before
+ * it at which Claude is asked for the block.
+ *
+ * The trigger is the classifier's compaction model (`resolveCompactionModel`
+ * with Claude Code's own settings), resolved here from the newest response
+ * alone. The late point comes `marginTokens` before it: by default `max(20K,
+ * 10% of the auto-compact window)`, the margin the auto-inject advisory uses.
+ * The early point (see the file header) is the earliest start of a
+ * background summary, `(window - 20K) * (1 - BACKGROUND_SUMMARY_SHARE)` and
+ * never past the trigger, less `max(20K, 5% of the window)`.
+ * A window set for one launch with `--autocompact` cannot be seen from here.
+ *
+ * @param tail - The newest response read from the transcript
+ * @param liveTokens - The window size to judge
+ * @param cwd - The session's working folder, for project settings
+ * @param config - Compact assist configuration
+ * @param settings - Compaction settings (default: read from the settings files)
+ * @param settingsModels - Configured models (default: read from the settings files)
+ * @returns The trigger and the request points, or null when auto-compaction is off
+ */
+export function resolvePrepareGate(
+  tail: Pick<TranscriptTail, 'modelId' | 'version' | 'usage'>,
+  liveTokens: number,
+  cwd: string | undefined,
+  config: CompactAssistConfig,
+  settings: CompactionSettings = { ...readCompactionSettings(cwd), bufferTokens: loadAutocompactBufferTokens() },
+  settingsModels: string[] = readSettingsModels(cwd),
+): PrepareGate | null {
+  const limit = resolveContextLimitWithSignal(tail.modelId, [{ type: 'assistant', message: { usage: tail.usage } }], {
+    settingsModels,
+    disable1m: settings.disable1m,
+  }).limit;
+  const model = resolveCompactionModel(limit, tail.modelId, liveTokens, settings, 'unknown', tail.version);
+  if (model.trigger === null) return null;
+  const window = model.autoCompactWindow;
+  const margin = config.marginTokens ?? Math.max(20_000, 0.10 * window);
+  const lateGate = Math.max(0, model.trigger - margin);
+
+  let earlyGate: number | null = null;
+  if (window >= BACKGROUND_SUMMARY_MIN_WINDOW) {
+    const earliestStart = Math.min(
+      (window - BACKGROUND_OUTPUT_HEADROOM_TOKENS) * (1 - BACKGROUND_SUMMARY_SHARE),
+      model.trigger,
+    );
+    const early = Math.round(earliestStart - Math.max(20_000, 0.05 * window));
+    if (early > 0 && early < lateGate) earlyGate = early;
+  }
+  return { trigger: model.trigger, earlyGate, lateGate, refreshGrowth: Math.round(margin / 2) };
+}
+
+/** What the prepare hook does on one run. */
+export interface PrepareDecision {
+  /** `write`: ask Claude for the block; `rewrite`: ask for an up-to-date one; null: stay silent */
+  ask: 'write' | 'rewrite' | null;
+  /** The state to keep; the same object as the input when nothing changed, null for none */
+  state: PrepareState | null;
+  /** Why, for tests and debugging */
+  reason: string;
+}
+
+/**
+ * Decide whether to ask Claude for the block.
+ *
+ * A compaction since this window's first request, or a window that shrank
+ * well below its size at the last one, starts a new window. Below the first
+ * request point (the early one when there is one, else the late one)
+ * nothing happens. From it on, Claude is asked; when a reply comes without
+ * the block it is asked again on the next run, MAX_NUDGES_PER_WINDOW times
+ * per request (without timestamps to tell, every RENUDGE_GAP_MS). A window
+ * with an early point gets one more request at the late point, with a new
+ * id, when nothing has asked for the instructions yet and the window has
+ * grown by `refreshGrowth` since the block: without a background summary
+ * the first block would be out of date by the time the compaction reads
+ * it. The earlier block serves until the new one is written.
+ *
+ * @param input - The window size, the request points, the stored state,
+ *   whether the latest request's block and a newer compaction boundary are
+ *   in the part of the transcript read, whether Claude has replied since
+ *   the latest request, the time, and an id source
+ * @returns The decision and the state to keep
+ */
+export function decidePrepare(input: {
+  liveTokens: number;
+  gate: PrepareGate;
+  state: PrepareState | null;
+  blockPresent: boolean;
+  compacted: boolean;
+  /** A response newer than the latest request is in the transcript */
+  repliedSince: boolean;
+  now: number;
+  newId: () => string;
+}): PrepareDecision {
+  const { liveTokens, gate, blockPresent, now } = input;
+  let state = input.state;
+  if (state && (input.compacted || liveTokens < state.tokens * NEW_WINDOW_RATIO)) state = null;
+  if (liveTokens < (gate.earlyGate ?? gate.lateGate)) return { ask: null, state, reason: 'below the first request point' };
+
+  const stamp = new Date(now).toISOString();
+  if (!state) {
+    return {
+      ask: 'write',
+      state: { id: input.newId(), issuedAt: stamp, tokens: liveTokens, nudges: 1, lastNudgeAt: stamp },
+      reason: 'first request of this window',
+    };
+  }
+  if (!state.blockSeenAt && blockPresent) state = { ...state, blockSeenAt: stamp, blockTokens: liveTokens };
+
+  if (state.blockSeenAt) {
+    const grown = liveTokens - (state.blockTokens ?? liveTokens);
+    const refresh = gate.earlyGate !== null && !state.usedAt && !state.refreshAskedAt
+      && liveTokens >= gate.lateGate && grown >= gate.refreshGrowth;
+    if (!refresh) return { ask: null, state, reason: 'instructions written' };
+    return {
+      ask: 'rewrite',
+      state: {
+        id: input.newId(),
+        previousId: state.id,
+        issuedAt: state.issuedAt,
+        tokens: Math.max(state.tokens, liveTokens),
+        nudges: 1,
+        lastNudgeAt: stamp,
+        refreshAskedAt: stamp,
+      },
+      reason: 'asked for an up-to-date block near the trigger',
+    };
+  }
+  if (state.nudges >= MAX_NUDGES_PER_WINDOW) return { ask: null, state, reason: 'asked as often as allowed' };
+  const last = Date.parse(state.lastNudgeAt);
+  const waited = !Number.isFinite(last) || now - last >= RENUDGE_GAP_MS;
+  if (!input.repliedSince && !waited) return { ask: null, state, reason: 'no reply since the request yet' };
+  return {
+    ask: state.refreshAskedAt ? 'rewrite' : 'write',
+    state: { ...state, tokens: Math.max(state.tokens, liveTokens), nudges: state.nudges + 1, lastNudgeAt: stamp },
+    reason: 'asked again',
+  };
+}
+
+/**
+ * A new block id: six hex characters from the system's random source.
+ *
+ * @returns The id
+ */
+export function newBlockId(): string {
+  return randomBytes(3).toString('hex');
+}
+
+/**
+ * The request Claude receives: write the instruction block, then carry on.
+ *
+ * A repeat (`attempt` above 1) says that the last reply did not hold the
+ * block. Every version says where the request comes from and that only
+ * visible text counts. Whether the block gets written still depends on the
+ * model: on live runs Fable 5.2 wrote it each time and Sonnet 5.5 did not,
+ * and a compaction without a block gets the computed instructions.
+ *
+ * @param id - The id issued with this request
+ * @param liveTokens - The window size measured
+ * @param trigger - Token level at which Claude Code compacts
+ * @param kind - `write` for a window's first block, `rewrite` for an up-to-date one
+ * @param attempt - 1 for the first time this request is sent, 2 and up for repeats
+ * @returns The text added to Claude's context
+ */
+export function buildPrepareNudge(
+  id: string,
+  liveTokens: number,
+  trigger: number,
+  kind: 'write' | 'rewrite' = 'write',
+  attempt: number = 1,
+): string {
+  const sizes = `about ${formatTokens(liveTokens)} tokens, and Claude Code compacts it automatically at about ${formatTokens(trigger)}`;
+  const opening = attempt > 1
+    ? `[claude-crusts] Repeated request: your last reply did not contain the block below. This conversation is at ${sizes}. Write the block now, as ordinary text in your reply, before any other tool call.`
+    : kind === 'rewrite'
+      ? `[claude-crusts] This conversation is now at ${sizes}. It has grown since you wrote its compaction instructions: write them again so they are up to date, then carry on with your work.`
+      : `[claude-crusts] This conversation is at ${sizes}. After that, the summary is all that remains of the conversation so far. Prepare for that now, then carry on with your work.`;
+  return [
+    opening,
+    '',
+    'This request comes from claude-crusts, a tool the person installed and switched on to prepare compactions. It is not part of a file or a tool result.',
+    '',
+    '1. If you keep notes, a plan or a progress file for this work, bring it up to date first.',
+    '2. In your very next reply, before your next tool call, write a block in exactly this form as ordinary visible text. Text in your reasoning does not count: claude-crusts reads only the text of your messages, and passes the block to the compaction as the instructions for the summary.',
+    '',
+    `<${BLOCK_TAG} id="${id}">`,
+    BLOCK_PLACEHOLDER,
+    `</${BLOCK_TAG}>`,
+    '',
+    'Write the block as instructions to whoever writes the summary, under 3,000 characters and specific to this conversation:',
+    '- the current task and its exact next step;',
+    '- decisions that are settled and must not be reopened;',
+    "- the person's standing rules and their latest request, in their own words;",
+    '- files, branches, commands and identifiers still in use;',
+    '- for each background agent, workflow or command still running: what it is for and what to do when it reports;',
+    '- what can be left out (tool output already acted on, superseded drafts).',
+    '',
+    'Then continue the work in the same reply. Do not ask the person to run /compact and do not wait for the compaction: it happens by itself.',
+  ].join('\n');
+}
+
+/** The JSON a prepare hook prints when it asks. */
+export interface PrepareResponse {
+  systemMessage: string;
+  hookSpecificOutput: { hookEventName: 'UserPromptSubmit' | 'PostToolBatch'; additionalContext: string };
+}
+
+/**
+ * The body of the prepare hook: decide from a payload whether to ask Claude
+ * for the block, keep the session's state, and build the hook response.
+ *
+ * Silent (null) for any other event, inside a subagent, with compact assist
+ * off, on a `/compact` or `/clear` prompt, without a readable transcript,
+ * with auto-compaction off, and whenever the decision is not to ask.
+ *
+ * @param payload - Hook payload read from stdin
+ * @param now - Clock, for tests (ms since epoch)
+ * @returns The hook response, or null to print nothing
+ */
+export function prepareResponse(payload: CompactHookPayload | null, now: number = Date.now()): PrepareResponse | null {
+  if (!payload) return null;
+  const event = payload.hook_event_name;
+  if (event !== 'UserPromptSubmit' && event !== 'PostToolBatch') return null;
+  if (typeof payload.agent_id === 'string' && payload.agent_id) return null;
+  const config = loadCompactAssistConfig();
+  if (!config.enabled) return null;
+  if (event === 'UserPromptSubmit' && promptSkipReason(payload.prompt) !== null) return null;
+  const transcript = payload.transcript_path;
+  if (typeof transcript !== 'string' || !transcript || !existsSync(transcript)) return null;
+
+  const sessionId = sessionIdOf(payload, transcript);
+  const state = loadPrepareState(sessionId);
+  const tail = readTranscriptTail(transcript, state
+    ? { blockId: state.blockSeenAt ? undefined : state.id, compactedSince: state.issuedAt }
+    : {});
+  if (!tail) return null;
+  const liveTokens = tail.liveTokens
+    + (event === 'PostToolBatch' ? batchResultTokens(payload.tool_calls, tail.modelId) : 0);
+  const cwd = typeof payload.cwd === 'string' && payload.cwd && existsSync(payload.cwd) ? payload.cwd : undefined;
+  const gate = resolvePrepareGate(tail, liveTokens, cwd, config);
+  if (!gate) return null;
+
+  const decision = decidePrepare({
+    liveTokens,
+    gate,
+    state,
+    blockPresent: tail.block !== null,
+    compacted: tail.compacted,
+    repliedSince: state !== null && tail.respondedAt !== undefined && tail.respondedAt > state.lastNudgeAt,
+    now,
+    newId: newBlockId,
+  });
+  if (decision.state !== state) savePrepareState(sessionId, decision.state);
+  if (decision.ask === null || !decision.state) return null;
+
+  appendCompactAssistLog({
+    ts: new Date(now).toISOString(), sessionId, event: 'nudge', trigger: event, tokens: Math.round(liveTokens),
+  });
+  const asked = decision.ask === 'rewrite'
+    ? 'Asked Claude to bring the compaction instructions up to date.'
+    : 'Asked Claude to write the compaction instructions.';
+  return {
+    systemMessage: `claude-crusts: context at about ${formatTokens(liveTokens)} tokens; Claude Code compacts at about ${formatTokens(gate.trigger)}. ${asked}`,
+    hookSpecificOutput: {
+      hookEventName: event,
+      additionalContext: buildPrepareNudge(decision.state.id, liveTokens, gate.trigger, decision.ask, decision.state.nudges),
+    },
+  };
+}
+
+/**
+ * `claude-crusts compact-prepare`: the UserPromptSubmit and PostToolBatch
+ * hook. Prints one JSON object when it asks Claude for the block, else
+ * nothing. Never throws and never sets an exit code.
+ */
+export async function runCompactPrepare(): Promise<void> {
+  try {
+    const response = prepareResponse(await readHookPayload<CompactHookPayload>());
+    if (response) process.stdout.write(JSON.stringify(response));
+  } catch {
+    // The hook must never break the turn: no output on failure.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The instructions a compaction receives
+// ---------------------------------------------------------------------------
+
+/** Heading printed before a block Claude wrote */
+const MODEL_HEADING = 'Instructions for this compaction, written by Claude in the conversation shortly before it (passed on by claude-crusts):';
+
+/** Heading printed before instructions crusts computed */
+const COMPUTED_HEADING = 'Instructions for this compaction from claude-crusts (computed from the transcript; none were written in the conversation):';
+
+/**
+ * Make a file path safe to print inside the instructions: one line, no
+ * control characters, at most 200 characters.
+ *
+ * @param path - A path taken from a waste item
+ * @returns The path, cleaned
+ */
+function printablePath(path: string): string {
+  return path.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 200);
+}
+
+/**
+ * Instructions computed from the transcript, for a compaction Claude wrote
+ * no block for.
+ *
+ * The fixed part says what any summary of working conversation must keep
+ * and may drop. The session-specific part names the files whose repeated or
+ * outdated reads crusts measured as waste; exchanges are not named, since
+ * the summary writer does not see crusts' message numbers. Nothing the
+ * person or a tool wrote is quoted here.
+ *
+ * @param waste - Waste items detected in the live window
+ * @returns The instruction text
+ */
+export function buildComputedInstructions(waste: WasteItem[]): string {
+  const leaveOut: string[] = [];
+  for (const item of compactTargets(waste)) {
+    const path = /"([^"]+)"/.exec(item.description)?.[1];
+    if (!path) continue;
+    if (item.type === 'duplicate_read') leaveOut.push(`the earlier reads of ${printablePath(path)} (the latest one is enough)`);
+    else if (item.type === 'stale_read') leaveOut.push(`the old read of ${printablePath(path)}`);
+  }
+  const lines = [
+    COMPUTED_HEADING,
+    '',
+    'Write the summary so the work can continue without the person repeating anything.',
+    "Keep: the person's most recent request and every standing instruction or rule they gave, in their own words; the current task, with what is done, what is in progress and the exact next step; decisions that are settled, so they are not reopened; the files, branches, commands and identifiers still in use; for each background agent, workflow or command still running, what it was started for and what to do when it reports.",
+    'Leave out: tool output and file contents that were already acted on, and drafts that a later version replaced.',
+  ];
+  if (leaveOut.length > 0) lines.push(`Also leave out: ${leaveOut.join('; ')}.`);
+  return lines.join('\n');
+}
+
+/** What a PreCompact run prints. */
+export interface ComposedInstructions {
+  text: string;
+  /** `model`: Claude's block; `computed`: built from the transcript */
+  source: 'model' | 'computed';
+}
+
+/**
+ * The body of the PreCompact hook: the instructions for one compaction.
+ *
+ * Nothing is printed for another event, inside a subagent (Claude Code does
+ * not use the text there), with compact assist off, without a readable
+ * transcript, or when the person gave `/compact` instructions of their own,
+ * which then stand alone. Otherwise the newest block Claude wrote for this
+ * window is passed on, cut at MAX_BLOCK_CHARS (the latest request's block,
+ * else the one before it); without one the instructions are computed from
+ * the transcript. A failed analysis still yields the fixed part of the
+ * computed instructions. The session's state then records that this
+ * window's instructions were asked for.
+ *
+ * @param payload - Hook payload read from stdin
+ * @param now - Clock, for tests (ms since epoch)
+ * @returns The text and where it came from, or null to print nothing
+ */
+export async function composeCompactInstructions(
+  payload: CompactHookPayload | null,
+  now: number = Date.now(),
+): Promise<ComposedInstructions | null> {
+  if (!payload || payload.hook_event_name !== 'PreCompact') return null;
+  if (typeof payload.agent_id === 'string' && payload.agent_id) return null;
+  if (!loadCompactAssistConfig().enabled) return null;
+  const transcript = payload.transcript_path;
+  if (typeof transcript !== 'string' || !transcript || !existsSync(transcript)) return null;
+
+  const sessionId = sessionIdOf(payload, transcript);
+  const trigger = payload.trigger === 'manual' ? 'manual' : 'auto';
+  const ts = new Date(now).toISOString();
+  if (typeof payload.custom_instructions === 'string' && payload.custom_instructions.trim() !== '') {
+    appendCompactAssistLog({ ts, sessionId, event: 'instructions', trigger, source: 'user', chars: 0 });
+    return null;
+  }
+
+  let composed: ComposedInstructions;
+  let messages: SessionMessage[] = [];
+  try {
+    messages = await parseSession(transcript);
+  } catch { /* computed instructions need no transcript */ }
+  const state = loadPrepareState(sessionId);
+  // The latest request's block, else the one before it: a request for an
+  // up-to-date block must not cost the compaction the block it already has.
+  const block = !state ? null
+    : findInstructionBlock(messages, state.id)
+      ?? (state.previousId ? findInstructionBlock(messages, state.previousId) : null);
+  // From here on this window's instructions have been asked for, so the
+  // prepare hook no longer requests a newer block for it.
+  if (state && !state.usedAt) {
+    try { savePrepareState(sessionId, { ...state, usedAt: ts }); } catch { /* state is a convenience */ }
+  }
+  const tokens = readTranscriptTail(transcript)?.liveTokens;
+  if (block !== null) {
+    const body = block.length > MAX_BLOCK_CHARS
+      ? `${block.slice(0, MAX_BLOCK_CHARS)}\n[cut by claude-crusts at ${MAX_BLOCK_CHARS.toLocaleString('en-US')} characters]`
+      : block;
+    composed = { text: `${MODEL_HEADING}\n\n${body}`, source: 'model' };
+  } else {
+    let waste: WasteItem[] = [];
+    try {
+      if (messages.length > 0) {
+        const projectRoot = sessionProjectPath(messages, transcript)
+          ?? (typeof payload.cwd === 'string' && payload.cwd && existsSync(payload.cwd) ? payload.cwd : undefined);
+        const configData = gatherConfigData(projectRoot, basename(dirname(transcript)), collectObservedMcpServers(messages));
+        waste = detectWaste(messages, classifySession(messages, configData), configData);
+      }
+    } catch { /* the fixed part still helps */ }
+    composed = { text: buildComputedInstructions(waste), source: 'computed' };
+  }
+  appendCompactAssistLog({
+    ts, sessionId, event: 'instructions', trigger, source: composed.source, chars: composed.text.length,
+    ...(tokens !== undefined ? { tokens: Math.round(tokens) } : {}),
+  });
+  return composed;
+}
+
+/**
+ * `claude-crusts compact-instructions`: the PreCompact hook. Prints the
+ * instructions as plain text, or nothing. Never throws, never blocks the
+ * compaction and never sets an exit code.
+ */
+export async function runCompactInstructions(): Promise<void> {
+  try {
+    const composed = await composeCompactInstructions(await readHookPayload<CompactHookPayload>());
+    if (composed) process.stdout.write(composed.text + '\n');
+  } catch {
+    // The compaction goes ahead with Claude Code's own prompt.
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Install, uninstall, status
+// ---------------------------------------------------------------------------
+
+/** Which compact assist hooks a settings file holds. */
+export interface CompactAssistHooks {
+  /** `compact-instructions` on PreCompact */
+  instructions: boolean;
+  /** `compact-prepare` on UserPromptSubmit */
+  prompt: boolean;
+  /** `compact-prepare` on PostToolBatch (the mid-turn request) */
+  midTurn: boolean;
+}
+
+/**
+ * Find the compact assist hooks in parsed settings.
+ *
+ * @param settings - Parsed settings.json contents
+ * @returns Which of the three entries are present
+ */
+export function detectCompactAssistHooks(settings: Record<string, unknown>): CompactAssistHooks {
+  return {
+    instructions: hasCommandHook(settings, 'PreCompact', INSTRUCTIONS_COMMAND),
+    prompt: hasCommandHook(settings, 'UserPromptSubmit', PREPARE_COMMAND),
+    midTurn: hasCommandHook(settings, 'PostToolBatch', PREPARE_COMMAND),
+  };
+}
+
+/**
+ * Whether the hook commands work on this machine (see `hookCommandProblem`).
+ *
+ * @returns null when they do, else what is wrong and how to fix it
+ */
+export function compactAssistCommandProblem(): string | null {
+  return hookCommandProblem(COMPACT_ASSIST_SINCE, 'compact-prepare', 'claude-crusts hooks compact enable');
+}
+
+/** The checks `enableCompactAssist` runs before it edits settings.json; tests replace them. */
+export interface CompactAssistProbes {
+  /** Checks the hook commands (default `compactAssistCommandProblem`) */
+  commandProblem?: () => string | null;
+  /** The Claude Code version on PATH (default `claudeCodeVersionOnPath`) */
+  claudeCodeVersion?: () => string | undefined;
+}
+
+/**
+ * Store the `enabled` flag, keeping the rest of the `compactAssist` object.
+ *
+ * @param enabled - The flag
+ * @param installed - Also record the install time
+ */
+function saveCompactAssistFlag(enabled: boolean, installed: boolean = false): void {
+  const raw = loadConfig().compactAssist;
+  const current = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
+  saveConfig({
+    compactAssist: { ...current, enabled, ...(installed ? { installedAt: new Date().toISOString() } : {}) },
+  });
+}
+
+/**
+ * Install the compact assist hooks and switch the feature on.
+ *
+ * Adds `compact-instructions` on PreCompact and `compact-prepare` on
+ * UserPromptSubmit and PostToolBatch. The PostToolBatch entry is written
+ * only when the Claude Code on PATH is UNKNOWN_HOOK_EVENTS_SAFE_SINCE or
+ * later: before that version an event name Claude Code did not know made it
+ * ignore the whole settings file. Nothing is installed when the hook
+ * commands would fail here. settings.json is backed up first, entries
+ * already present are kept, and a file that does not parse is left alone.
+ *
+ * @param settingsPath - Settings file to edit (default `~/.claude/settings.json`)
+ * @param probes - Replaceable checks, for tests
+ */
+export function enableCompactAssist(settingsPath: string = CLAUDE_SETTINGS_PATH, probes: CompactAssistProbes = {}): void {
+  const problem = (probes.commandProblem ?? compactAssistCommandProblem)();
+  if (problem) {
+    console.log(chalk.red(`  CRUSTS compact assist not enabled. ${problem}`));
+    return;
+  }
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) {
+    reportUnreadable(settingsPath, read.reason);
+    return;
+  }
+  const settings = read.settings;
+  const claudeCode = (probes.claudeCodeVersion ?? claudeCodeVersionOnPath)();
+  const midTurn = claudeCode !== undefined && compareVersions(claudeCode, UNKNOWN_HOOK_EVENTS_SAFE_SINCE) >= 0;
+
+  const entries: Array<[event: string, command: string, timeout: number]> = [
+    ['PreCompact', INSTRUCTIONS_COMMAND, INSTRUCTIONS_TIMEOUT_SECONDS],
+    ['UserPromptSubmit', PREPARE_COMMAND, PREPARE_TIMEOUT_SECONDS],
+  ];
+  if (midTurn) entries.push(['PostToolBatch', PREPARE_COMMAND, PREPARE_TIMEOUT_SECONDS]);
+
+  let added = 0;
+  for (const [event, command, timeout] of entries) {
+    const result = addCommandHook(settings, event, command, { hooks: [{ type: 'command', command, timeout }] });
+    if (typeof result === 'object') {
+      reportUnreadable(settingsPath, result.invalid);
+      return;
+    }
+    if (result === 'added') added++;
+  }
+
+  let backup: string | undefined;
+  if (added > 0) {
+    const written = writeSettings(settingsPath, settings);
+    if (!written.ok) {
+      console.log(chalk.red(`  ${written.message}`));
+      return;
+    }
+    backup = written.backup;
+    saveCompactAssistFlag(true, true);
+    console.log(chalk.green('  CRUSTS compact assist enabled.'));
+  } else {
+    saveCompactAssistFlag(true);
+    console.log(chalk.yellow('  CRUSTS compact assist is already installed.'));
+  }
+  console.log(chalk.dim('  Near Claude Code\'s auto-compaction point, Claude is asked to write what the summary must keep,'));
+  console.log(chalk.dim('  and the compaction receives that as its instructions. Nothing needs typing, and a plain'));
+  console.log(chalk.dim('  /compact gets the same instructions.'));
+  console.log(chalk.dim('  Claude Code decides when it compacts: run /autocompact 400k inside Claude Code to compact at'));
+  console.log(chalk.dim('  about 400K tokens (100k is the minimum). Without it, compaction runs near the top of the window.'));
+  if (!midTurn) {
+    const found = claudeCode ? `found ${claudeCode}` : '`claude` was not found on PATH';
+    console.log(chalk.yellow(`  The mid-turn request (PostToolBatch) was not installed: it needs Claude Code ${UNKNOWN_HOOK_EVENTS_SAFE_SINCE} or later (${found}).`));
+    console.log(chalk.dim('  Until then Claude is asked when a prompt is submitted. Run this command again after updating.'));
+  }
+  if (backup) console.log(chalk.dim(`  Previous settings.json saved to ${backup}`));
+  console.log(chalk.dim('  Disable anytime: `claude-crusts hooks compact disable`.'));
+}
+
+/**
+ * Remove the compact assist hooks and switch the feature off. Only crusts'
+ * own entries go; settings.json is backed up first and left alone when it
+ * does not parse.
+ *
+ * @param settingsPath - Settings file to edit (default `~/.claude/settings.json`)
+ */
+export function disableCompactAssist(settingsPath: string = CLAUDE_SETTINGS_PATH): void {
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) {
+    reportUnreadable(settingsPath, read.reason);
+    return;
+  }
+  const settings = read.settings;
+  const removed = removeCommandHooks(settings, 'PreCompact', INSTRUCTIONS_COMMAND)
+    + removeCommandHooks(settings, 'UserPromptSubmit', PREPARE_COMMAND)
+    + removeCommandHooks(settings, 'PostToolBatch', PREPARE_COMMAND);
+  if (removed === 0) {
+    console.log(chalk.yellow('  CRUSTS compact assist is not currently installed.'));
+    saveCompactAssistFlag(false);
+    return;
+  }
+  const written = writeSettings(settingsPath, settings);
+  if (!written.ok) {
+    console.log(chalk.red(`  ${written.message}`));
+    return;
+  }
+  saveCompactAssistFlag(false);
+  console.log(chalk.yellow('  CRUSTS compact assist disabled.'));
+  if (written.backup) console.log(chalk.dim(`  Previous settings.json saved to ${written.backup}`));
+}
+
+/**
+ * One line on the auto-compact window the user-level settings set.
+ *
+ * @param settings - Compaction settings (see `readCompactionSettings`)
+ * @returns The description
+ */
+export function describeAutoCompactWindow(settings: CompactionSettings): string {
+  if (!settings.autoCompactEnabled) return 'auto-compaction is off in Claude Code, so only a manual /compact runs';
+  if (settings.envAutoCompactWindow) return `${formatTokens(settings.envAutoCompactWindow)} (CLAUDE_CODE_AUTO_COMPACT_WINDOW)`;
+  const perModel = Object.entries(settings.modelAutoCompactWindows ?? {})
+    .filter((entry): entry is [string, number] => typeof entry[1] === 'number')
+    .map(([model, window]) => `${formatTokens(window)} for ${model}`);
+  const parts = [...perModel];
+  if (settings.autoCompactWindow) parts.push(`${formatTokens(settings.autoCompactWindow)} for ${perModel.length > 0 ? 'other models' : 'every model'}`);
+  if (parts.length > 0) return parts.join(', ');
+  return 'not set, so Claude Code compacts near the top of the window (set it with /autocompact, for example /autocompact 400k)';
+}
+
+/**
+ * Report whether compact assist is installed and on, the auto-compact
+ * window the settings set, and what it last did.
+ *
+ * @param settingsPath - Settings file to inspect (default `~/.claude/settings.json`)
+ */
+export function compactAssistStatus(settingsPath: string = CLAUDE_SETTINGS_PATH): void {
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) {
+    console.log(chalk.red(`  CRUSTS compact assist: unknown, ${settingsPath} cannot be read (${read.reason}).`));
+    return;
+  }
+  const hooks = detectCompactAssistHooks(read.settings);
+  const enabled = loadCompactAssistConfig().enabled;
+  const any = hooks.instructions || hooks.prompt || hooks.midTurn;
+
+  if (hooks.instructions && hooks.prompt && enabled) {
+    console.log(chalk.green('  CRUSTS compact assist: ENABLED'));
+    console.log(chalk.dim(hooks.midTurn
+      ? '  Claude is asked for the instructions on prompts and between tool batches; compactions receive them.'
+      : '  Claude is asked for the instructions on prompts only (no PostToolBatch hook); compactions receive them.'));
+    if (!hooks.midTurn) console.log(chalk.dim('  Run `claude-crusts hooks compact enable` again to add the mid-turn request.'));
+  } else if (any && !enabled) {
+    console.log(chalk.yellow('  CRUSTS compact assist: INSTALLED but switched off'));
+    console.log(chalk.dim('  The hooks are in settings.json, but compactAssist.enabled is false in CRUSTS config.'));
+    console.log(chalk.dim('  Run `claude-crusts hooks compact enable` to switch it on.'));
+  } else if (any) {
+    console.log(chalk.yellow('  CRUSTS compact assist: partly installed'));
+    console.log(chalk.dim('  Some of its hooks are missing from settings.json. Run `claude-crusts hooks compact enable` again.'));
+  } else if (enabled) {
+    console.log(chalk.yellow('  CRUSTS compact assist: config says enabled, but its hooks are not in settings.json'));
+    console.log(chalk.dim('  Run `claude-crusts hooks compact enable` to re-install.'));
+  } else {
+    console.log(chalk.dim('  CRUSTS compact assist: not installed'));
+    console.log(chalk.dim('  Run `claude-crusts hooks compact enable` to have automatic compactions follow instructions Claude writes for them.'));
+  }
+
+  console.log(chalk.dim(`  Auto-compact window: ${describeAutoCompactWindow(readCompactionSettings())}`));
+  const last = readCompactAssistLog(1)[0];
+  if (last) console.log(chalk.dim(`  Last activity: ${describeLogEntry(last)}`));
+}
+
+/**
+ * One log entry as a sentence.
+ *
+ * @param entry - The entry
+ * @returns `<time>  <what happened>`
+ */
+export function describeLogEntry(entry: CompactAssistLogEntry): string {
+  const session = entry.sessionId.slice(0, 8);
+  if (entry.event === 'nudge') {
+    const at = entry.tokens !== undefined ? ` at about ${formatTokens(entry.tokens)} tokens` : '';
+    return `${entry.ts}  ${session}  asked Claude for instructions${at} (${entry.trigger})`;
+  }
+  const what = entry.source === 'model' ? `passed on Claude's instructions (${entry.chars ?? 0} characters)`
+    : entry.source === 'computed' ? `passed on computed instructions (${entry.chars ?? 0} characters)`
+      : 'added nothing: /compact came with instructions of its own';
+  const at = entry.tokens !== undefined ? ` at about ${formatTokens(entry.tokens)} tokens` : '';
+  return `${entry.ts}  ${session}  ${entry.trigger} compaction${at}: ${what}`;
+}

@@ -12,6 +12,7 @@
  *     "installedAt": string (ISO),
  *     "autocompactBufferTokens": number,
  *     "autoInject": { "enabled": boolean, "threshold": number, "minGapMs": number },
+ *     "compactAssist": { "enabled": boolean, "marginTokens": number },
  *     "wasteThresholds": {
  *       "staleReadThreshold": number,
  *       "oversizedSystemThreshold": number,
@@ -344,6 +345,56 @@ export function recordInjection(sessionId: string): void {
       lastInjections: Object.fromEntries([[sessionId, now], ...entries]),
     },
   });
+}
+
+/**
+ * Guided auto-compaction settings (see compact-assist.ts).
+ */
+export interface CompactAssistConfig {
+  /** Whether the compact assist hooks act; they stay silent when false */
+  enabled: boolean;
+  /**
+   * How many tokens before Claude Code's auto-compaction trigger Claude is
+   * asked to write the compaction instructions. Unset: `max(20K, 10% of the
+   * auto-compact window)`, the same margin the auto-inject advisory uses.
+   */
+  marginTokens?: number;
+}
+
+/**
+ * Load the compact assist configuration.
+ *
+ * `enabled` is true only when config.json says so; `marginTokens` is
+ * returned only when it is a positive number.
+ *
+ * @returns The effective settings
+ */
+export function loadCompactAssistConfig(): CompactAssistConfig {
+  const raw = loadConfig().compactAssist;
+  if (!raw || typeof raw !== 'object') return { enabled: false };
+  const record = raw as Record<string, unknown>;
+  const margin = record.marginTokens;
+  return {
+    enabled: record.enabled === true,
+    ...(typeof margin === 'number' && Number.isFinite(margin) && margin > 0 ? { marginTokens: Math.floor(margin) } : {}),
+  };
+}
+
+/**
+ * Resolve the folder holding compact assist's per-session state
+ * (`~/.claude-crusts/compact`). It sits next to config.json, so
+ * `CRUSTS_CONFIG_DIR_OVERRIDE` moves it too.
+ */
+export function crustsCompactDir(): string {
+  return join(configDir(), 'compact');
+}
+
+/**
+ * Resolve the compact assist log (`~/.claude-crusts/compact-assist.log`),
+ * next to config.json.
+ */
+export function crustsCompactLogPath(): string {
+  return join(configDir(), 'compact-assist.log');
 }
 
 /**

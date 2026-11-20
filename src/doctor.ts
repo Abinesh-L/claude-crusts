@@ -3,8 +3,8 @@
  *
  * Verifies that Claude Code is installed and discoverable, that the user's
  * `~/.claude` tree contains the files crusts depends on, that Claude Code
- * keeps transcripts long enough to analyse, that hooks and the statusline
- * (if enabled) are configured consistently, that calibration data exists,
+ * keeps transcripts long enough to analyse, that hooks, compact assist and
+ * the statusline (if enabled) are configured consistently, that calibration data exists,
  * and that the backup directory used by `optimize --apply` is writable.
  * Every check returns `pass | warn | fail` with a short message.
  *
@@ -17,11 +17,12 @@ import { homedir } from 'os';
 import { join } from 'path';
 import chalk from 'chalk';
 import { CRUSTS_DIR } from './calibrator.ts';
-import { discoverSessions, readLatestClaudeCodeVersion } from './scanner.ts';
+import { discoverSessions, readLatestClaudeCodeVersion, readCompactionSettings } from './scanner.ts';
 import { compareVersions } from './built-in-tools.ts';
-import { crustsSessionsDir, stripBom } from './config.ts';
+import { crustsSessionsDir, loadCompactAssistConfig, stripBom } from './config.ts';
 import { loadSessionSummaries } from './session-summary.ts';
 import { detectStatusHooks, statusHookCommandProblem } from './hooks.ts';
+import { compactAssistCommandProblem, describeAutoCompactWindow, detectCompactAssistHooks } from './compact-assist.ts';
 import { VERSION } from './version.ts';
 import type { SessionInfo } from './types.ts';
 
@@ -272,6 +273,70 @@ export function checkHookIntegration(
   };
 }
 
+/** What the compact assist check needs besides settings.json. */
+export interface CompactAssistContext {
+  /** `compactAssist.enabled` in crusts' config */
+  enabled: boolean;
+  /** Checks the hook commands (see `compactAssistCommandProblem`) */
+  commandProblem: () => string | null;
+  /** One line on the auto-compact window (see `describeAutoCompactWindow`) */
+  window: string;
+  /** Whether Claude Code's auto-compaction is on */
+  autoCompactEnabled: boolean;
+}
+
+/**
+ * The 'Compact assist' check for parsed settings.
+ *
+ * Passes when the feature is not installed (it is optional) and when all of
+ * it is installed, switched on and able to run. Warns when only some of its
+ * hooks are present, when the hooks are there but the feature is switched
+ * off, when the hook commands would fail here (every tool batch would then
+ * end with a hook error), and when Claude Code's auto-compaction is off, in
+ * which case only a manual /compact receives the instructions.
+ *
+ * @param settings - Parsed settings.json, or null when missing or unreadable
+ * @param context - crusts' own state and the checks that touch the machine
+ * @returns The check result
+ */
+export function checkCompactAssist(settings: Record<string, unknown> | null, context: CompactAssistContext): DoctorCheck {
+  const name = 'Compact assist';
+  if (!settings) return { name, status: 'warn', detail: 'settings.json is missing or unreadable, so the compact assist state is unknown.' };
+
+  const hooks = detectCompactAssistHooks(settings);
+  if (!hooks.instructions && !hooks.prompt && !hooks.midTurn) {
+    return {
+      name,
+      status: 'pass',
+      detail: 'Not installed (optional). Run `claude-crusts hooks compact enable` to have automatic compactions follow instructions Claude writes for them.',
+    };
+  }
+  if (!hooks.instructions || !hooks.prompt) {
+    return { name, status: 'warn', detail: 'Partly installed: some of its hooks are missing from settings.json. Run `claude-crusts hooks compact enable` again.' };
+  }
+  if (!context.enabled) {
+    return { name, status: 'warn', detail: 'Its hooks are installed but it is switched off in CRUSTS config. Run `claude-crusts hooks compact enable` to switch it on, or `claude-crusts hooks compact disable` to remove the hooks.' };
+  }
+  const problem = context.commandProblem();
+  if (problem) return { name, status: 'warn', detail: `The compact assist hooks cannot run, so each tool batch ends with a hook error. ${problem}` };
+  if (!context.autoCompactEnabled) {
+    return { name, status: 'warn', detail: 'Installed, but auto-compaction is off in Claude Code, so only a manual /compact receives the instructions.' };
+  }
+  const midTurn = hooks.midTurn ? '' : ' The mid-turn request (PostToolBatch) is not installed; run `claude-crusts hooks compact enable` again to add it.';
+  return { name, status: 'pass', detail: `Installed: compactions receive instructions Claude writes for them. Auto-compact window: ${context.window}.${midTurn}` };
+}
+
+/** Report the compact assist install state from ~/.claude/settings.json. */
+function checkCompactAssistInstall(): DoctorCheck {
+  const compaction = readCompactionSettings();
+  return checkCompactAssist(readSettings(), {
+    enabled: loadCompactAssistConfig().enabled,
+    commandProblem: compactAssistCommandProblem,
+    window: describeAutoCompactWindow(compaction),
+    autoCompactEnabled: compaction.autoCompactEnabled,
+  });
+}
+
 /** Report statusline integration presence. */
 function checkStatusline(): DoctorCheck {
   const settings = readSettings();
@@ -359,6 +424,7 @@ export function runDoctor(): DoctorReport {
       claudeCodeVersion: newestRecordedClaudeCodeVersion(sessions),
     }),
     checkHooks(),
+    checkCompactAssistInstall(),
     checkStatusline(),
     checkCalibration(),
     checkTrendHistory(),
