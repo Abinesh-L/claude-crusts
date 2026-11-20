@@ -176,4 +176,46 @@ describe('statusline install / uninstall on a temp settings.json', () => {
     printed(() => installStatusline(settingsPath));
     expect(printed(() => statuslineStatus(settingsPath))).toContain('CRUSTS statusline: installed');
   });
+
+  test('install does not replace a statusLine in a shape it does not know', () => {
+    for (const entry of ['"my-own-line"', '{ "type": "command" }', '["my-own-line"]', 'true']) {
+      const other = `{\n  "statusLine": ${entry}\n}\n`;
+      writeFileSync(settingsPath, other, 'utf-8');
+      const out = printed(() => installStatusline(settingsPath));
+      expect(out).toContain('already has a statusLine entry that CRUSTS does not recognise');
+      expect(readFileSync(settingsPath, 'utf-8')).toBe(other);
+    }
+    expect(backups()).toEqual([]);
+    expect(readState()).toBeNull();
+    // An entry set to null is no entry.
+    writeFileSync(settingsPath, '{\n  "statusLine": null\n}\n', 'utf-8');
+    expect(printed(() => installStatusline(settingsPath))).toContain('CRUSTS statusline installed.');
+  });
+
+  test('status says so when settings.json cannot be read, and does not call it removed', () => {
+    printed(() => installStatusline(settingsPath));
+    for (const content of ['{ "statusLine": { "command": "claude-crusts statusline" }, }\n', 'null\n', '[]\n']) {
+      writeFileSync(settingsPath, content, 'utf-8');
+      const out = printed(() => statuslineStatus(settingsPath));
+      expect(out).toContain('CRUSTS statusline: unknown');
+      expect(out).not.toContain('entry was removed');
+    }
+  });
+
+  test('a state file that holds no object reads as no state', () => {
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(join(configDir, 'statusline.json'), 'null\n', 'utf-8');
+    expect(printed(() => statuslineStatus(settingsPath))).toContain('CRUSTS statusline: not installed');
+  });
+
+  test('install and uninstall finish when the note in crusts\' own folder cannot be written', () => {
+    // The config folder is a file here, so nothing can be written into it.
+    writeFileSync(configDir, 'not a folder', 'utf-8');
+    const installed = printed(() => installStatusline(settingsPath));
+    expect(installed).toContain('CRUSTS statusline installed.');
+    expect(installed).toContain('could not note the install in its own folder');
+    expect(readSettingsFile().statusLine).toEqual({ type: 'command', command: STATUSLINE_COMMAND, padding: 0 });
+    expect(printed(() => uninstallStatusline(settingsPath))).toContain('CRUSTS statusline removed.');
+    expect(readSettingsFile()).toEqual({});
+  });
 });

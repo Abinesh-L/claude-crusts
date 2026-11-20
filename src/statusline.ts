@@ -54,7 +54,10 @@ const GLYPH = '●';
 function readJson(path: string, fallback: Record<string, unknown> = {}): Record<string, unknown> {
   if (!existsSync(path)) return { ...fallback };
   try {
-    return JSON.parse(stripBom(readFileSync(path, 'utf-8'))) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(stripBom(readFileSync(path, 'utf-8')));
+    // A file holding `null`, a list or a bare value is not a settings object.
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { ...fallback };
+    return parsed as Record<string, unknown>;
   } catch {
     return { ...fallback };
   }
@@ -72,6 +75,24 @@ function writeJson(path: string, data: Record<string, unknown>): void {
   const dir = join(path, '..');
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   writeFileSync(path, JSON.stringify(data, null, 2) + '\n', 'utf-8');
+}
+
+/**
+ * Note the install state in crusts' own folder. The note only feeds
+ * `statusline status`; settings.json is what makes the statusline run, and
+ * it is already written when this is called, so a failure here is reported
+ * and never thrown.
+ *
+ * @param state - The note to keep
+ * @returns What went wrong, or undefined when the note was written
+ */
+function recordStatuslineState(state: Record<string, unknown>): string | undefined {
+  try {
+    writeJson(statuslineConfigPath(), state);
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -97,9 +118,11 @@ function hasCrustsStatusline(settings: Record<string, unknown>): boolean {
 /**
  * Install the CRUSTS statusline into Claude Code settings.
  *
- * Idempotent — skips if already installed. Warns and aborts if a
- * different statusLine command is already configured, to avoid
- * clobbering the user's own setup. settings.json is backed up before it is
+ * Idempotent: skips if already installed. Warns and aborts when any other
+ * statusLine entry is there (another command, or a shape this code does not
+ * know), to avoid clobbering the user's own setup. The install is noted in
+ * crusts' own folder afterwards; a failure there is reported, since the
+ * statusline already works. settings.json is backed up before it is
  * written, and left alone when it does not parse: rewriting it from `{}`
  * would drop every other setting in it.
  *
@@ -118,9 +141,16 @@ export function installStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH): 
     return;
   }
 
-  const existing = settings.statusLine as { command?: string } | undefined;
-  if (existing && typeof existing === 'object' && existing.command) {
-    console.log(chalk.red(`  A different statusLine is already configured: ${existing.command}`));
+  // Any statusLine that is there belongs to the person: one with a command
+  // is named, and one in a shape this code does not know is left alone too.
+  const existing: unknown = settings.statusLine;
+  if (existing !== undefined && existing !== null) {
+    const command = typeof existing === 'object' ? (existing as { command?: unknown }).command : undefined;
+    if (typeof command === 'string' && command) {
+      console.log(chalk.red(`  A different statusLine is already configured: ${command}`));
+    } else {
+      console.log(chalk.red('  settings.json already has a statusLine entry that CRUSTS does not recognise (not an object with a command).'));
+    }
     console.log(chalk.dim('  Remove it manually from ~/.claude/settings.json before installing CRUSTS.'));
     return;
   }
@@ -136,12 +166,10 @@ export function installStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH): 
     console.log(chalk.red(`  ${written.message}`));
     return;
   }
-  writeJson(statuslineConfigPath(), {
-    installed: true,
-    installedAt: new Date().toISOString(),
-  });
+  const noteProblem = recordStatuslineState({ installed: true, installedAt: new Date().toISOString() });
 
   console.log(chalk.green('  CRUSTS statusline installed.'));
+  if (noteProblem) console.log(chalk.yellow(`  CRUSTS could not note the install in its own folder (${noteProblem}); the statusline works all the same.`));
   console.log(chalk.dim('  A one-character context-health glyph will appear in your Claude Code statusline.'));
   if (written.backup) console.log(chalk.dim(`  Previous settings.json saved to ${written.backup}`));
   console.log(chalk.dim('  Run `claude-crusts statusline uninstall` to remove.'));
@@ -166,7 +194,7 @@ export function uninstallStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH)
 
   if (!hasCrustsStatusline(settings)) {
     console.log(chalk.yellow('  CRUSTS statusline is not currently installed.'));
-    writeJson(statuslineConfigPath(), { installed: false });
+    recordStatuslineState({ installed: false });
     return;
   }
 
@@ -176,7 +204,7 @@ export function uninstallStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH)
     console.log(chalk.red(`  ${written.message}`));
     return;
   }
-  writeJson(statuslineConfigPath(), { installed: false });
+  recordStatuslineState({ installed: false });
 
   console.log(chalk.yellow('  CRUSTS statusline removed.'));
   if (written.backup) console.log(chalk.dim(`  Previous settings.json saved to ${written.backup}`));
@@ -192,8 +220,13 @@ export function uninstallStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH)
  */
 export function statuslineStatus(settingsPath: string = CLAUDE_SETTINGS_PATH): void {
   const config = readJson(statuslineConfigPath());
-  const settings = readJson(settingsPath);
-  const actuallyInstalled = hasCrustsStatusline(settings);
+  // A settings file that does not parse says nothing about the install.
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) {
+    console.log(chalk.red(`  CRUSTS statusline: unknown, ${settingsPath} cannot be read (${read.reason}).`));
+    return;
+  }
+  const actuallyInstalled = hasCrustsStatusline(read.settings);
   const configSays = config.installed === true;
 
   if (actuallyInstalled && configSays) {
