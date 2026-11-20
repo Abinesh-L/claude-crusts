@@ -285,8 +285,10 @@ const SYNTHETIC_MODEL = '<synthetic>';
 /**
  * Oldest Claude Code whose transcripts the rewind rule (chain.ts) was checked
  * on: the way records are linked back to this version, and Claude Code's own
- * request records from 2.1.300. A transcript last written by an older
- * version, or by none it names, is read top to bottom as before.
+ * request records from 2.1.300. Records written by an older version, or
+ * before the transcript names one, are never judged: the rule looks only at
+ * what was written after the newest of them, so a session started on an old
+ * version and continued on a new one keeps its old part as it is.
  */
 export const REWIND_RULE_SINCE = '2.1.214';
 
@@ -354,7 +356,7 @@ export function isAnalyzedRecord(parsed: Record<string, unknown>): boolean {
  *     the conversation moved back past stays in the file though it is no
  *     longer sent. Those records are left out (see chain.ts), and
  *     `rewoundRecords` says how many. `CRUSTS_INCLUDE_REWOUND=1` keeps them,
- *     as 0.8.2 and earlier did.
+ *     as 0.8.2 and earlier did (any value but 0, false, no, off or nothing).
  *
  * Malformed lines are skipped with a warning logged to stderr.
  *
@@ -380,8 +382,12 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
   const chainIndex = new Map<string, number>();
   const messageAt: number[] = [];
   let tip = -1;
-  // The Claude Code version that wrote the newest record naming one.
-  let latestVersion: string | undefined;
+  // The Claude Code version in effect (the one the newest record naming a
+  // version names), whether the rewind rule was checked on it, and the
+  // newest record written while it was not: nothing up to there is judged.
+  let version: string | undefined;
+  let ruleChecked = false;
+  let floor = -1;
   let lineNumber = 0;
   let skippedLines = 0;
   // The latest compaction boundary still waiting for its idle notice, if any.
@@ -408,7 +414,11 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
     try {
       const parsed = JSON.parse(line) as Record<string, unknown>;
 
-      if (typeof parsed.version === 'string' && parsed.version.length > 0) latestVersion = parsed.version;
+      if (typeof parsed.version === 'string' && parsed.version.length > 0 && parsed.version !== version) {
+        version = parsed.version;
+        // NaN (a version that does not parse) fails the comparison too.
+        ruleChecked = compareVersions(version, REWIND_RULE_SINCE) >= 0;
+      }
 
       // Resume replays: first occurrence of a uuid wins, later copies skipped.
       const uuid = parsed.uuid;
@@ -426,6 +436,7 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
         chainIndex.set(uuid, chainAt);
         chain.push(toChainRecord(parsed, uuid));
         messageAt.push(-1);
+        if (!ruleChecked) floor = chainAt;
         if (isTipCandidate(chain[chainAt]!)) tip = chainAt;
       }
 
@@ -455,7 +466,7 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
     );
   }
 
-  return withoutRewound(messages, chain, messageAt, tip, latestVersion);
+  return withoutRewound(messages, chain, messageAt, tip, floor);
 }
 
 /** What `parseSession` left out of each transcript it returned, by the returned array */
@@ -507,7 +518,8 @@ function toChainRecord(parsed: Record<string, unknown>, uuid: string): ChainReco
  * @param chain - Every uuid-bearing record of the file
  * @param messageAt - For each chain record, its index in `messages` or -1
  * @param tip - Index in `chain` of the newest record the conversation can end on
- * @param version - Claude Code version that wrote the transcript last, if known
+ * @param floor - Index in `chain` of the newest record written by a Claude
+ *   Code version the rule was not checked on (or by none named yet), or -1
  * @returns `messages` itself when nothing is left out, else a new array
  */
 function withoutRewound(
@@ -515,16 +527,16 @@ function withoutRewound(
   chain: ChainRecord[],
   messageAt: number[],
   tip: number,
-  version: string | undefined,
+  floor: number,
 ): SessionMessage[] {
-  const keepAll = process.env.CRUSTS_INCLUDE_REWOUND;
-  if (keepAll !== undefined && !/^(0|false|no|off)$/i.test(keepAll)) return messages;
-  // NaN (no version, or one that does not parse) fails the comparison too.
-  if (version === undefined || !(compareVersions(version, REWIND_RULE_SINCE) >= 0)) return messages;
+  // Set to anything but 0, false, no or off, the variable keeps every
+  // record. Empty or blank counts as not set.
+  const keepAll = process.env.CRUSTS_INCLUDE_REWOUND?.trim();
+  if (keepAll && !/^(0|false|no|off)$/i.test(keepAll)) return messages;
 
   const dropped = new Set<number>();
   const responses = new Set<string>();
-  for (const at of findAbandoned(chain, tip)) {
+  for (const at of findAbandoned(chain, tip, floor)) {
     const index = messageAt[at]!;
     if (index < 0) continue;
     dropped.add(index);

@@ -12,8 +12,15 @@
  * `findAbandoned` names the records that are off the live conversation, so
  * `parseSession` can leave them out. The rule was derived from, and checked
  * against, Claude Code's own request records (2.1.300+ transcripts record
- * which messages each API request kept): over 6,652 requests in 8 real
+ * which messages each API request kept): over 6,883 requests in 8 real
  * sessions it never dropped a message that was sent.
+ *
+ * Known limit: nothing written before the path's first record is judged. In
+ * interactive transcripts the first prompt hangs off a few leading records,
+ * so a conversation restarted from its first prompt is seen like any other
+ * rewind. A first prompt with no parent was only found in `claude -p`
+ * transcripts, which cannot rewind; if an interactive one ever restarts as a
+ * second parentless prompt, the first conversation stays counted.
  */
 
 /** What a transcript record is, as far as the walk needs to know */
@@ -92,17 +99,28 @@ export function isTipCandidate(record: ChainRecord): boolean {
  *     hanging off the path with a prompt, command output or response in it
  *     was abandoned; attachments alone are kept, since Claude Code can write
  *     two of them against the same parent.
- *   - its parent is not in the file, or was written before the judged part:
- *     nothing shows it was abandoned.
+ *   - its parent is not in the file, or is not judged itself (written before
+ *     the judged part, written after the tip, or a subagent record): nothing
+ *     shows it was abandoned.
+ *
+ * `floor` moves the start of the judged part forward: records up to and
+ * including that index are left as they are, and the record at it counts as
+ * live. `parseSession` passes the newest record written by a Claude Code
+ * version the rule was not checked on.
+ *
+ * Liveness is settled in repeated passes, one more for every level of
+ * "written before its parent". Real transcripts settle in two or three; a
+ * chain written entirely backwards would take one pass per record.
  *
  * @param records - Every uuid-bearing record of the transcript, in file order
  * @param tip - Index of the newest record `isTipCandidate` accepts, or -1
+ * @param floor - Index of the last record that must not be judged, or -1
  * @returns Indices of the abandoned records (empty when nothing is abandoned)
  */
-export function findAbandoned(records: readonly ChainRecord[], tip: number): Set<number> {
+export function findAbandoned(records: readonly ChainRecord[], tip: number, floor: number = -1): Set<number> {
   const abandoned = new Set<number>();
   const count = records.length;
-  if (tip < 0 || tip >= count) return abandoned;
+  if (tip < 0 || tip >= count || floor >= tip) return abandoned;
 
   const indexOf = new Map<string, number>();
   for (let i = 0; i < count; i++) {
@@ -138,6 +156,7 @@ export function findAbandoned(records: readonly ChainRecord[], tip: number): Set
     start = i;
     break;
   }
+  if (floor > start) start = floor;
 
   // 3. Which judged records have conversation at or below them.
   const hasConversation = new Uint8Array(count);
@@ -161,7 +180,10 @@ export function findAbandoned(records: readonly ChainRecord[], tip: number): Set
       if (record.sidechain) continue;
       const at = parent[i]!;
       let isLive: boolean;
-      if (at < start) isLive = true;
+      // A parent that is not judged (older than the judged part, newer than
+      // the tip, or a subagent record) can never be marked live, and says
+      // nothing against its child.
+      if (at < start || at > tip || records[at]!.sidechain) isLive = true;
       else if (record.kind === 'assistant') isLive = record.group !== null && liveGroups.has(record.group);
       else if (!live[at]) isLive = false;
       else if (record.kind === 'tool-result') isLive = true;
