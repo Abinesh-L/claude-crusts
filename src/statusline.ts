@@ -14,18 +14,25 @@
  */
 
 import { homedir } from 'os';
-import { join } from 'path';
+import { dirname, join } from 'path';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import chalk from 'chalk';
-import { CRUSTS_DIR } from './calibrator.ts';
-import { stripBom } from './config.ts';
+import { crustsConfigPath, stripBom } from './config.ts';
+import { readSettingsForEdit, reportUnreadable, writeSettings } from './hooks.ts';
 import type { CrustsBreakdown } from './types.ts';
 
 /** Path to Claude Code's global settings */
 const CLAUDE_SETTINGS_PATH = join(homedir(), '.claude', 'settings.json');
 
-/** Path to CRUSTS statusline state file */
-const STATUSLINE_CONFIG_PATH = join(CRUSTS_DIR, 'statusline.json');
+/**
+ * Path to the CRUSTS statusline state file: `statusline.json` next to
+ * config.json, so `CRUSTS_CONFIG_DIR_OVERRIDE` moves both (tests).
+ *
+ * @returns Absolute path of the state file
+ */
+function statuslineConfigPath(): string {
+  return join(dirname(crustsConfigPath()), 'statusline.json');
+}
 
 /** The exact command string we install — used for idempotent detection */
 export const STATUSLINE_COMMAND = 'claude-crusts statusline';
@@ -92,10 +99,19 @@ function hasCrustsStatusline(settings: Record<string, unknown>): boolean {
  *
  * Idempotent — skips if already installed. Warns and aborts if a
  * different statusLine command is already configured, to avoid
- * clobbering the user's own setup.
+ * clobbering the user's own setup. settings.json is backed up before it is
+ * written, and left alone when it does not parse: rewriting it from `{}`
+ * would drop every other setting in it.
+ *
+ * @param settingsPath - Settings file to edit (default `~/.claude/settings.json`)
  */
-export function installStatusline(): void {
-  const settings = readJson(CLAUDE_SETTINGS_PATH);
+export function installStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH): void {
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) {
+    reportUnreadable(settingsPath, read.reason);
+    return;
+  }
+  const settings = read.settings;
 
   if (hasCrustsStatusline(settings)) {
     console.log(chalk.yellow('  CRUSTS statusline is already installed.'));
@@ -115,14 +131,19 @@ export function installStatusline(): void {
     padding: 0,
   };
 
-  writeJson(CLAUDE_SETTINGS_PATH, settings);
-  writeJson(STATUSLINE_CONFIG_PATH, {
+  const written = writeSettings(settingsPath, settings);
+  if (!written.ok) {
+    console.log(chalk.red(`  ${written.message}`));
+    return;
+  }
+  writeJson(statuslineConfigPath(), {
     installed: true,
     installedAt: new Date().toISOString(),
   });
 
   console.log(chalk.green('  CRUSTS statusline installed.'));
   console.log(chalk.dim('  A one-character context-health glyph will appear in your Claude Code statusline.'));
+  if (written.backup) console.log(chalk.dim(`  Previous settings.json saved to ${written.backup}`));
   console.log(chalk.dim('  Run `claude-crusts statusline uninstall` to remove.'));
 }
 
@@ -130,22 +151,35 @@ export function installStatusline(): void {
  * Remove the CRUSTS statusline entry from Claude Code settings.
  *
  * Only removes the entry if its command matches ours — never clobbers
- * a user-configured statusLine that has replaced CRUSTS.
+ * a user-configured statusLine that has replaced CRUSTS. settings.json is
+ * backed up before it is written, and left alone when it does not parse.
+ *
+ * @param settingsPath - Settings file to edit (default `~/.claude/settings.json`)
  */
-export function uninstallStatusline(): void {
-  const settings = readJson(CLAUDE_SETTINGS_PATH);
+export function uninstallStatusline(settingsPath: string = CLAUDE_SETTINGS_PATH): void {
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) {
+    reportUnreadable(settingsPath, read.reason);
+    return;
+  }
+  const settings = read.settings;
 
   if (!hasCrustsStatusline(settings)) {
     console.log(chalk.yellow('  CRUSTS statusline is not currently installed.'));
-    writeJson(STATUSLINE_CONFIG_PATH, { installed: false });
+    writeJson(statuslineConfigPath(), { installed: false });
     return;
   }
 
   delete settings.statusLine;
-  writeJson(CLAUDE_SETTINGS_PATH, settings);
-  writeJson(STATUSLINE_CONFIG_PATH, { installed: false });
+  const written = writeSettings(settingsPath, settings);
+  if (!written.ok) {
+    console.log(chalk.red(`  ${written.message}`));
+    return;
+  }
+  writeJson(statuslineConfigPath(), { installed: false });
 
   console.log(chalk.yellow('  CRUSTS statusline removed.'));
+  if (written.backup) console.log(chalk.dim(`  Previous settings.json saved to ${written.backup}`));
 }
 
 /**
@@ -153,10 +187,12 @@ export function uninstallStatusline(): void {
  *
  * Cross-references the local config file with the actual settings.json
  * contents to detect manual modifications.
+ *
+ * @param settingsPath - Settings file to read (default `~/.claude/settings.json`)
  */
-export function statuslineStatus(): void {
-  const config = readJson(STATUSLINE_CONFIG_PATH);
-  const settings = readJson(CLAUDE_SETTINGS_PATH);
+export function statuslineStatus(settingsPath: string = CLAUDE_SETTINGS_PATH): void {
+  const config = readJson(statuslineConfigPath());
+  const settings = readJson(settingsPath);
   const actuallyInstalled = hasCrustsStatusline(settings);
   const configSays = config.installed === true;
 

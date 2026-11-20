@@ -94,7 +94,7 @@ function errorText(err: unknown): string {
 }
 
 /** A settings file read for editing: its object, or why it must not be rewritten. */
-type SettingsRead =
+export type SettingsRead =
   | { ok: true; settings: Record<string, unknown> }
   | { ok: false; reason: string };
 
@@ -109,7 +109,7 @@ type SettingsRead =
  * @param path - Absolute path to the settings file
  * @returns The parsed object, or the reason it cannot be edited
  */
-function readSettingsForEdit(path: string): SettingsRead {
+export function readSettingsForEdit(path: string): SettingsRead {
   if (!existsSync(path)) return { ok: true, settings: {} };
   let raw: string;
   try {
@@ -172,7 +172,7 @@ function backupSettings(path: string): string | undefined {
 }
 
 /** Outcome of writing an edited settings file. */
-type SettingsWrite =
+export type SettingsWrite =
   | { ok: true; backup: string | undefined }
   | { ok: false; message: string };
 
@@ -187,7 +187,7 @@ type SettingsWrite =
  * @param settings - The edited settings object
  * @returns The backup's path (undefined when the file is new), or what failed
  */
-function writeSettings(path: string, settings: Record<string, unknown>): SettingsWrite {
+export function writeSettings(path: string, settings: Record<string, unknown>): SettingsWrite {
   let backup: string | undefined;
   try {
     backup = backupSettings(path);
@@ -209,7 +209,7 @@ function writeSettings(path: string, settings: Record<string, unknown>): Setting
  * @param path - The settings file
  * @param reason - Why it cannot be edited
  */
-function reportUnreadable(path: string, reason: string): void {
+export function reportUnreadable(path: string, reason: string): void {
   console.log(chalk.red(`  Cannot read ${path} (${reason}).`));
   console.log(chalk.dim('  It was left unchanged. Fix the file, then run this command again.'));
 }
