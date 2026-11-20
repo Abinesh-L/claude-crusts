@@ -291,7 +291,9 @@ export interface CompactAssistContext {
  * Passes when the feature is not installed (it is optional) and when all of
  * it is installed, switched on and able to run. Warns when only some of its
  * hooks are present, when the hooks are there but the feature is switched
- * off, when the hook commands would fail here (every tool batch would then
+ * off, when it is switched on but its hooks are gone (the auto-inject
+ * advisory then speaks again, since nothing prepares a compaction), when
+ * the hook commands would fail here (every tool batch would then
  * end with a hook error), and when Claude Code's auto-compaction is off, in
  * which case only a manual /compact receives the instructions.
  *
@@ -305,6 +307,9 @@ export function checkCompactAssist(settings: Record<string, unknown> | null, con
 
   const hooks = detectCompactAssistHooks(settings);
   if (!hooks.instructions && !hooks.prompt && !hooks.midTurn) {
+    if (context.enabled) {
+      return { name, status: 'warn', detail: 'CRUSTS config says compact assist is on, but its hooks are not in settings.json, so nothing prepares a compaction. Run `claude-crusts hooks compact enable` to install them, or `claude-crusts hooks compact disable` to switch it off.' };
+    }
     return {
       name,
       status: 'pass',

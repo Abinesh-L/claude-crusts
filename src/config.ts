@@ -244,7 +244,7 @@ const RENAME_RETRY_DELAY_MS = 15;
  *
  * @param ms - Milliseconds to wait
  */
-function sleepSync(ms: number): void {
+export function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 

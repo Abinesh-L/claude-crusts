@@ -11,7 +11,9 @@
  * nothing under ~/.claude or ~/.claude-crusts is read or written.
  */
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import {
+  appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync,
+} from 'fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
 import {
@@ -19,13 +21,14 @@ import {
   RENUDGE_GAP_MS, UNKNOWN_HOOK_EVENTS_SAFE_SINCE,
   batchResultTokens, buildComputedInstructions, buildPrepareNudge, compactAssistStatus, composeCompactInstructions,
   decidePrepare, describeAutoCompactWindow, describeLogEntry, detectCompactAssistHooks, disableCompactAssist,
-  enableCompactAssist, extractInstructionBlock, findInstructionBlock, loadPrepareState, prepareResponse,
-  readCompactAssistLog, readTranscriptTail, resolvePrepareGate, savePrepareState,
+  enableCompactAssist, extractInstructionBlock, findBlockSince, findInstructionBlock, loadPrepareState, prepareResponse,
+  readCompactAssistLog, readTranscriptTail, renderCompactAssistLog, resolvePrepareGate, savePrepareState,
 } from '../src/compact-assist.ts';
-import type { CompactHookPayload, PrepareState } from '../src/compact-assist.ts';
+import type { CompactHookPayload, PrepareState, TranscriptTail } from '../src/compact-assist.ts';
+import { compactAssistPrepares } from '../src/auto-inject.ts';
 import { checkCompactAssist } from '../src/doctor.ts';
 import { loadCompactAssistConfig, loadConfig } from '../src/config.ts';
-import type { CompactionSettings, SessionMessage, WasteItem } from '../src/types.ts';
+import type { CompactionSettings, CrustsBreakdown, SessionMessage, WasteItem } from '../src/types.ts';
 
 const repoRoot = resolve(import.meta.dir, '..');
 
@@ -117,6 +120,32 @@ function writeTranscript(path: string, records: Array<Record<string, unknown>>):
   writeFileSync(path, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf-8');
 }
 
+/** Append records to a JSONL transcript. */
+function appendRecords(path: string, records: Array<Record<string, unknown>>): void {
+  appendFileSync(path, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf-8');
+}
+
+/** The record Claude Code writes after a compaction boundary: the summary. */
+function summaryRecord(): Record<string, unknown> {
+  return {
+    type: 'user', uuid: `s${++uuidCounter}`, sessionId: 'fixture', version: '2.1.328', isCompactSummary: true,
+    message: { role: 'user', content: 'Summary of the work so far.' },
+  };
+}
+
+/**
+ * The reading of a transcript's end, for tests that expect one.
+ *
+ * @param path - Transcript path
+ * @param search - What else to look for
+ * @returns The reading, or null
+ */
+function reading(path: string, search: Parameters<typeof readTranscriptTail>[1] = {}): TranscriptTail | null {
+  const tail = readTranscriptTail(path, search);
+  if (tail === 'compacted') throw new Error('the transcript ends on a compaction');
+  return tail;
+}
+
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
@@ -140,6 +169,15 @@ describe('extractInstructionBlock', () => {
     const newer = BODY.replace('orders', 'invoices');
     expect(extractInstructionBlock(`${block('a1b2c3', BODY)}\n${block('a1b2c3', newer)}`, 'a1b2c3')).toBe(newer);
     expect(extractInstructionBlock(`${block('a1b2c3', BODY)}\n${block('a1b2c3', BLOCK_PLACEHOLDER)}`, 'a1b2c3')).toBe(BODY);
+  });
+
+  test('instructions that mention the closing tag are not cut short at the mention', () => {
+    const body = `${BODY}\nDo not keep the example </${BLOCK_TAG}> tag from the request, only what stands here.\nAlso keep the list of open branches.`;
+    expect(extractInstructionBlock(`Noted.\n${block('a1b2c3', body)}\nCarrying on.`, 'a1b2c3')).toBe(body);
+    // Two blocks, the first with such a mention: each keeps its own text.
+    const newer = BODY.replace('orders', 'invoices');
+    expect(extractInstructionBlock(`${block('a1b2c3', body)}\n${block('a1b2c3', newer)}`, 'a1b2c3')).toBe(newer);
+    expect(extractInstructionBlock(`${block('a1b2c3', body)}\n${block('a1b2c3', BLOCK_PLACEHOLDER)}`, 'a1b2c3')).toBe(body);
   });
 });
 
@@ -197,52 +235,61 @@ describe('resolvePrepareGate', () => {
   test('a 200K model: trigger 167K, asked from 124K and again from 147K', () => {
     // Early point: (200K - 20K) * 0.8 = 144K, less max(20K, 5% of 200K).
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, config, DEFAULT_SETTINGS, []))
-      .toEqual({ trigger: 167_000, earlyGate: 124_000, lateGate: 147_000, refreshGrowth: 10_000 });
+      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 147_000, refreshGrowth: 10_000 });
   });
 
   test('a native 1M model: trigger 967K, asked from 734K and again from 867K', () => {
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, DEFAULT_SETTINGS, []))
-      .toEqual({ trigger: 967_000, earlyGate: 734_000, lateGate: 867_000, refreshGrowth: 50_000 });
+      .toEqual({ limit: 1_000_000, trigger: 967_000, earlyGate: 734_000, lateGate: 867_000, refreshGrowth: 50_000 });
   });
 
   test('a 400K auto-compact window moves every point', () => {
     const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 400_000 };
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, settings, []))
-      .toEqual({ trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000 });
+      .toEqual({ limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000 });
   });
 
   test('a window under 200K has the late point only', () => {
     const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 100_000 };
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 50_000, undefined, config, settings, []))
-      .toEqual({ trigger: 67_000, earlyGate: null, lateGate: 47_000, refreshGrowth: 10_000 });
+      .toEqual({ limit: 1_000_000, trigger: 67_000, earlyGate: null, lateGate: 47_000, refreshGrowth: 10_000 });
   });
 
   test('marginTokens moves the late point; an early point that would not come first is dropped', () => {
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, { enabled: true, marginTokens: 30_000 }, DEFAULT_SETTINGS, []))
-      .toEqual({ trigger: 167_000, earlyGate: 124_000, lateGate: 137_000, refreshGrowth: 15_000 });
+      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 137_000, refreshGrowth: 15_000 });
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, { enabled: true, marginTokens: 50_000 }, DEFAULT_SETTINGS, []))
-      .toEqual({ trigger: 167_000, earlyGate: null, lateGate: 117_000, refreshGrowth: 25_000 });
+      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: null, lateGate: 117_000, refreshGrowth: 25_000 });
   });
 
   test('a percent override that fires early pulls the early point under it', () => {
     // Trigger: floor((1M - 20K) * 30 / 100) = 294K. The early point is never past the trigger.
     const settings = { ...DEFAULT_SETTINGS, autoCompactPct: 30 };
     const gate = resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, settings, []);
-    expect(gate).toEqual({ trigger: 294_000, earlyGate: null, lateGate: 194_000, refreshGrowth: 50_000 });
+    expect(gate).toEqual({ limit: 1_000_000, trigger: 294_000, earlyGate: null, lateGate: 194_000, refreshGrowth: 50_000 });
   });
 
   test('null when auto-compaction is off', () => {
     const settings = { ...DEFAULT_SETTINGS, autoCompactEnabled: false };
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, config, settings, [])).toBeNull();
   });
+
+  test('a margin larger than half the compaction point is cut to half of it', () => {
+    // Uncut, a 200K margin would put the request at the start of every window.
+    const gate = resolvePrepareGate(tail('claude-opus-4-6'), 10_000, undefined, { enabled: true, marginTokens: 200_000 }, DEFAULT_SETTINGS, []);
+    expect(gate).toEqual({ limit: 200_000, trigger: 167_000, earlyGate: null, lateGate: 83_500, refreshGrowth: 41_750 });
+    // A percent override that leaves a tiny trigger: the margin shrinks with it.
+    const tiny = resolvePrepareGate(tail('claude-opus-4-6'), 5_000, undefined, config, { ...DEFAULT_SETTINGS, autoCompactPct: 5 }, []);
+    expect(tiny).toMatchObject({ trigger: 9_000, lateGate: 4_500, earlyGate: null });
+  });
 });
 
 describe('decidePrepare', () => {
   const now = Date.parse('2026-11-19T12:00:00Z');
   /** A 100K window: one request point. */
-  const single = { trigger: 67_000, earlyGate: null, lateGate: 47_000, refreshGrowth: 10_000 };
+  const single = { limit: 1_000_000, trigger: 67_000, earlyGate: null, lateGate: 47_000, refreshGrowth: 10_000 };
   /** A 400K window: an early and a late point. */
-  const double = { trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000 };
+  const double = { limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000 };
   const state: PrepareState = {
     id: 'a1b2c3', issuedAt: '2026-11-19T11:50:00.000Z', tokens: 50_000, nudges: 1, lastNudgeAt: '2026-11-19T11:50:00.000Z',
   };
@@ -330,6 +377,85 @@ describe('decidePrepare', () => {
     expect(decide({ state: settled, compacted: true, liveTokens: 20_000 })).toMatchObject({ ask: null, state: null });
     // No boundary in the part read, but the window is far smaller than at the request.
     expect(decide({ state: { ...settled, tokens: 900_000 }, liveTokens: 50_000 }).ask).toBe('write');
+  });
+
+  test('a request records the compaction point and where the transcript ended', () => {
+    const d = decide({ transcriptSize: 12_345 });
+    expect(d.state).toMatchObject({ trigger: 67_000, scanFrom: 12_345 });
+    // A repeat moves the start of the search to where the last one ended.
+    const repeat = decide({ state: { ...state, scanFrom: 12_345 }, repliedSince: true, scannedTo: 20_000, transcriptSize: 20_500 });
+    expect(repeat.state).toMatchObject({ nudges: 2, scanFrom: 20_000 });
+  });
+
+  test('an estimate for a tool batch that ran high is not taken for a compaction afterwards', () => {
+    const twoHundred = { limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 147_000, refreshGrowth: 10_000 };
+    // Asked at an estimated 170K: 110K measured, plus a large tool result.
+    const asked = decide({ gate: twoHundred, liveTokens: 170_500, measuredTokens: 110_000 });
+    expect(asked.ask).toBe('write');
+    expect(asked.state).toMatchObject({ tokens: 110_000 });
+    // The next response measures 130K: the same window, and its block counts.
+    const next = decide({ gate: twoHundred, state: asked.state, liveTokens: 130_500, measuredTokens: 130_500, blockPresent: true, repliedSince: true });
+    expect(next.ask).toBeNull();
+    expect(next.state).toMatchObject({ id: asked.state!.id, blockTokens: 130_500 });
+  });
+
+  test('a new window is told by what was measured, however large the estimate on top of it', () => {
+    const twoHundred = { limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 147_000, refreshGrowth: 10_000 };
+    const settled: PrepareState = { ...state, tokens: 150_000, blockSeenAt: '2026-11-19T11:51:00.000Z', blockTokens: 151_000 };
+    // Compacted to 40K (no boundary in the part read), then one tool batch estimated at 100K.
+    const refilled = decide({ gate: twoHundred, state: settled, liveTokens: 140_000, measuredTokens: 40_000 });
+    expect(refilled.ask).toBe('write');
+    expect(refilled.state!.id).not.toBe('a1b2c3');
+    expect(refilled.state).toMatchObject({ tokens: 40_000 });
+  });
+
+  test('when the compaction point moves up, the requests start over and the block written serves meanwhile', () => {
+    // Asked and answered for a 200K window; the window turns out to be 1M.
+    const answered: PrepareState = {
+      ...state, tokens: 150_000, trigger: 167_000, blockSeenAt: '2026-11-19T11:51:00.000Z', blockTokens: 151_000,
+      refreshAskedAt: '2026-11-19T11:50:30.000Z', usedAt: '2026-11-19T11:52:00.000Z',
+    };
+    const million = { limit: 1_000_000, trigger: 967_000, earlyGate: 734_000, lateGate: 867_000, refreshGrowth: 50_000 };
+    // Below the new first point: nothing yet, and the state stays as it is.
+    const waiting = decide({ gate: million, state: answered, liveTokens: 500_000 });
+    expect(waiting.ask).toBeNull();
+    expect(waiting.state).toBe(answered);
+    // At the new early point: a new request, with the old block kept as the one before it.
+    const again = decide({ gate: million, state: answered, liveTokens: 740_000, transcriptSize: 9_000 });
+    expect(again.ask).toBe('rewrite');
+    expect(again.state).toMatchObject({ previousId: 'a1b2c3', trigger: 967_000, nudges: 1, scanFrom: 9_000, tokens: 740_000 });
+    expect(again.state!.id).not.toBe('a1b2c3');
+    expect(again.state!.blockSeenAt).toBeUndefined();
+    expect(again.state!.refreshAskedAt).toBeUndefined();
+    expect(again.state!.usedAt).toBeUndefined();
+    // Its block is written; near the new trigger an up-to-date one is asked for, as in any window.
+    const seen = decide({ gate: million, state: again.state, liveTokens: 745_000, blockPresent: true });
+    expect(seen.ask).toBeNull();
+    const late = decide({ gate: million, state: seen.state, liveTokens: 870_000 });
+    expect(late.ask).toBe('rewrite');
+    expect(late.state).toMatchObject({ previousId: again.state!.id, refreshAskedAt: new Date(now).toISOString() });
+    // A first request that was never answered leaves no block to keep.
+    const unanswered = decide({ gate: million, state: { ...state, tokens: 150_000, trigger: 167_000, nudges: 3 }, liveTokens: 740_000 });
+    expect(unanswered.ask).toBe('write');
+    expect(unanswered.state!.previousId).toBeUndefined();
+    // A point that moved by less than the refresh distance changes nothing.
+    const { usedAt: _used, ...unused } = answered;
+    expect(decide({ gate: { ...million, trigger: 990_000 }, state: { ...unused, trigger: 967_000 }, liveTokens: 800_000 }).ask).toBeNull();
+  });
+
+  test('after the last request allowed is answered without the block, it is no longer looked for', () => {
+    const spent = { ...state, nudges: MAX_NUDGES_PER_WINDOW };
+    // No reply yet: still waiting for it.
+    expect(decide({ state: spent }).state).toBe(spent);
+    const gaveUp = decide({ state: spent, repliedSince: true });
+    expect(gaveUp.ask).toBeNull();
+    expect(gaveUp.state!.gaveUpAt).toBe(new Date(now).toISOString());
+  });
+
+  test('a block is noted even while the window is below the request point', () => {
+    const low = decide({ gate: double, state, liveTokens: 60_000, blockPresent: true });
+    expect(low.ask).toBeNull();
+    expect(low.state).toMatchObject({ id: 'a1b2c3', blockTokens: 60_000 });
   });
 });
 
@@ -454,6 +580,14 @@ describe('compact assist in a sandbox', () => {
     return { hook_event_name: event, session_id: 'fixture', transcript_path: transcript, cwd: join(sandbox, 'project'), ...extra };
   }
 
+  /** A settings.json with compact assist's hooks on prompts and on compactions. */
+  const INSTALLED_HOOKS = {
+    hooks: {
+      UserPromptSubmit: [{ hooks: [{ type: 'command', command: PREPARE_COMMAND }] }],
+      PreCompact: [{ hooks: [{ type: 'command', command: INSTRUCTIONS_COMMAND }] }],
+    },
+  };
+
   describe('readTranscriptTail', () => {
     test('reads the newest real main-thread response', () => {
       writeTranscript(transcript, [
@@ -465,8 +599,9 @@ describe('compact assist in a sandbox', () => {
         assistantRecord('a zeroed copy', 0, { zeroed: true }),
         assistantRecord('synthetic', 10, { model: '<synthetic>' }),
       ]);
-      const tail = readTranscriptTail(transcript);
-      expect(tail).toMatchObject({ liveTokens: 150_700, modelId: 'claude-opus-4-6', version: '2.1.328', block: null, compacted: false });
+      const tail = reading(transcript);
+      expect(tail).toMatchObject({ liveTokens: 150_700, modelId: 'claude-opus-4-6', version: '2.1.328', compacted: false });
+      expect(tail!.size).toBe(statSync(transcript).size);
     });
 
     test('finds the usage behind more than one read of tool output', () => {
@@ -475,24 +610,7 @@ describe('compact assist in a sandbox', () => {
         assistantRecord('reading', 120_000),
         toolResultRecord('z'.repeat(700_000)),
       ]);
-      expect(readTranscriptTail(transcript)?.liveTokens).toBe(120_500);
-    });
-
-    test('finds a block Claude wrote, and not one in a tool result', () => {
-      writeTranscript(transcript, [
-        userRecord('go on'),
-        assistantRecord(`Prepared.\n\n${block('a1b2c3', BODY)}`, 150_000),
-        toolResultRecord('more output'),
-        assistantRecord('carrying on', 152_000),
-      ]);
-      expect(readTranscriptTail(transcript, { blockId: 'a1b2c3' })?.block).toBe(BODY);
-      expect(readTranscriptTail(transcript, { blockId: 'ffffff' })?.block).toBeNull();
-
-      writeTranscript(transcript, [
-        assistantRecord('reading', 150_000),
-        toolResultRecord(block('a1b2c3', BODY)),
-      ]);
-      expect(readTranscriptTail(transcript, { blockId: 'a1b2c3' })?.block).toBeNull();
+      expect(reading(transcript)?.liveTokens).toBe(120_500);
     });
 
     test('reports a compaction boundary newer than the given time, judged by the newest one', () => {
@@ -502,12 +620,27 @@ describe('compact assist in a sandbox', () => {
         { ...boundaryRecord(), timestamp: '2026-11-19T12:00:00.000Z' },
         assistantRecord('fresh', 30_000),
       ]);
-      expect(readTranscriptTail(transcript)?.compacted).toBe(false);
-      expect(readTranscriptTail(transcript, { compactedSince: '2026-11-19T11:00:00.000Z' })?.compacted).toBe(true);
-      expect(readTranscriptTail(transcript, { compactedSince: '2026-11-19T13:00:00.000Z' })?.compacted).toBe(false);
+      expect(reading(transcript)?.compacted).toBe(false);
+      expect(reading(transcript, { compactedSince: '2026-11-19T11:00:00.000Z' })?.compacted).toBe(true);
+      expect(reading(transcript, { compactedSince: '2026-11-19T13:00:00.000Z' })?.compacted).toBe(false);
       // The word in a tool result is not a boundary.
       writeTranscript(transcript, [assistantRecord('work', 150_000), toolResultRecord('{"subtype":"compact_boundary","timestamp":"2099-01-01T00:00:00.000Z"}')]);
-      expect(readTranscriptTail(transcript, { compactedSince: '2026-11-19T11:00:00.000Z' })?.compacted).toBe(false);
+      expect(reading(transcript, { compactedSince: '2026-11-19T11:00:00.000Z' })?.compacted).toBe(false);
+    });
+
+    test('a compaction with no response after it is reported as such, not as the window it replaced', () => {
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 150_000), boundaryRecord(), summaryRecord()]);
+      expect(readTranscriptTail(transcript)).toBe('compacted');
+      expect(readTranscriptTail(transcript, { compactedSince: '2026-11-19T11:00:00.000Z' })).toBe('compacted');
+      // A copy with no usage of its own is not a response.
+      appendRecords(transcript, [assistantRecord('a zeroed copy', 0, { zeroed: true })]);
+      expect(readTranscriptTail(transcript)).toBe('compacted');
+      // A subagent's compaction is not this conversation's.
+      writeTranscript(transcript, [assistantRecord('working', 150_000), { ...boundaryRecord(), isSidechain: true }]);
+      expect(reading(transcript)?.liveTokens).toBe(150_500);
+      // Once a response follows the compaction, it is the reading.
+      writeTranscript(transcript, [assistantRecord('working', 150_000), boundaryRecord(), summaryRecord(), assistantRecord('fresh', 30_000)]);
+      expect(reading(transcript)?.liveTokens).toBe(30_500);
     });
 
     test('null for a transcript without a response, and for a missing file', () => {
@@ -519,7 +652,66 @@ describe('compact assist in a sandbox', () => {
     test('a line still being written is passed over', () => {
       writeTranscript(transcript, [userRecord('go'), assistantRecord('done', 150_000)]);
       appendFileSync(transcript, '{"type":"assistant","message":{"usage":{"input_tok', 'utf-8');
-      expect(readTranscriptTail(transcript)?.liveTokens).toBe(150_500);
+      expect(reading(transcript)?.liveTokens).toBe(150_500);
+    });
+  });
+
+  describe('findBlockSince', () => {
+    test('finds a block Claude wrote after the given point, and not one in a tool result or before it', () => {
+      writeTranscript(transcript, [userRecord('go on'), assistantRecord('working', 150_000)]);
+      const asked = statSync(transcript).size;
+      appendRecords(transcript, [
+        assistantRecord(`Prepared.\n\n${block('a1b2c3', BODY)}`, 150_000),
+        toolResultRecord('more output'),
+        assistantRecord('carrying on', 152_000),
+      ]);
+      const size = statSync(transcript).size;
+      expect(findBlockSince(transcript, asked, 'a1b2c3').found).toBe(true);
+      expect(findBlockSince(transcript, asked, 'ffffff')).toEqual({ found: false, scannedTo: size });
+      // Written before the point searched from: not found.
+      expect(findBlockSince(transcript, size, 'a1b2c3')).toEqual({ found: false, scannedTo: size });
+      // A search can be stopped short of the end.
+      expect(findBlockSince(transcript, 0, 'a1b2c3', asked)).toEqual({ found: false, scannedTo: asked });
+
+      // Only text Claude wrote in the main conversation counts.
+      writeTranscript(transcript, [
+        assistantRecord('reading', 150_000),
+        toolResultRecord(block('a1b2c3', BODY)),
+        userRecord(block('a1b2c3', BODY)),
+        assistantRecord(block('a1b2c3', BODY), 150_000, { sidechain: true }),
+      ]);
+      expect(findBlockSince(transcript, 0, 'a1b2c3').found).toBe(false);
+    });
+
+    test('finds a block that megabytes of tool output have pushed far from the end', () => {
+      writeTranscript(transcript, [userRecord('go on')]);
+      const asked = statSync(transcript).size;
+      appendRecords(transcript, [assistantRecord(block('a1b2c3', BODY), 150_000)]);
+      // 110 tool results of 80 KB each: several reads, each cutting a line and a two-byte character.
+      const output = JSON.stringify(toolResultRecord('é'.repeat(40_000))) + '\n';
+      for (let i = 0; i < 110; i++) appendFileSync(transcript, output, 'utf-8');
+      expect(statSync(transcript).size).toBeGreaterThan(8 * 1024 * 1024);
+      expect(findBlockSince(transcript, asked, 'a1b2c3').found).toBe(true);
+      // A block at the very end, behind all of it, is found as well.
+      appendRecords(transcript, [assistantRecord(block('d4e5f6', BODY), 151_000)]);
+      expect(findBlockSince(transcript, asked, 'd4e5f6')).toEqual({ found: true, scannedTo: statSync(transcript).size });
+    });
+
+    test('a line still being written is read again by the next search', () => {
+      writeTranscript(transcript, [userRecord('go on')]);
+      const asked = statSync(transcript).size;
+      const line = JSON.stringify(assistantRecord(block('a1b2c3', BODY), 150_000));
+      appendFileSync(transcript, line.slice(0, 260), 'utf-8');
+      const first = findBlockSince(transcript, asked, 'a1b2c3');
+      expect(first).toEqual({ found: false, scannedTo: asked });
+      appendFileSync(transcript, line.slice(260) + '\n', 'utf-8');
+      expect(findBlockSince(transcript, first.scannedTo, 'a1b2c3').found).toBe(true);
+    });
+
+    test('a transcript shorter than the starting point is searched from its end; a missing one holds nothing', () => {
+      writeTranscript(transcript, [userRecord('go on'), assistantRecord(block('a1b2c3', BODY), 150_000)]);
+      expect(findBlockSince(transcript, 50_000_000, 'a1b2c3').found).toBe(true);
+      expect(findBlockSince(join(sandbox, 'missing.jsonl'), 0, 'a1b2c3')).toEqual({ found: false, scannedTo: 0 });
     });
   });
 
@@ -590,7 +782,132 @@ describe('compact assist in a sandbox', () => {
       expect(prepareResponse(payload('PostToolBatch', { tool_calls: [{ tool_response: 'x'.repeat(40_000) }] }), now)).toBeNull();
       const big = prepareResponse(payload('PostToolBatch', { tool_calls: [{ tool_response: 'x'.repeat(200_000) }] }), now);
       expect(big?.hookSpecificOutput.hookEventName).toBe('PostToolBatch');
-      expect(loadPrepareState('fixture')?.tokens).toBe(150_500);
+      expect(big?.systemMessage).toContain('context at about 151K tokens');
+      // The state keeps what was measured, not the estimate.
+      expect(loadPrepareState('fixture')?.tokens).toBe(100_500);
+    });
+
+    test('a tool result too large for the window counts as a full window, not more', () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('reading', 100_000)]);
+      const huge = prepareResponse(payload('PostToolBatch', { tool_calls: [{ tool_response: 'x'.repeat(6_000_000) }] }), now);
+      expect(huge?.systemMessage).toContain('context at about 200K tokens; Claude Code compacts at about 167K');
+    });
+
+    test('an estimate that ran high does not cost the window its block', () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('reading', 110_000)]);
+      // A whitespace-heavy result of 240,000 characters is estimated far above what it measures.
+      expect(prepareResponse(payload('PostToolBatch', { tool_calls: [{ tool_response: ' '.repeat(240_000) }] }), now)).not.toBeNull();
+      const id = loadPrepareState('fixture')!.id;
+      appendRecords(transcript, [{ ...assistantRecord(block(id, BODY), 130_000), timestamp: new Date(now + 3_000).toISOString() }]);
+      expect(prepareResponse(payload('PostToolBatch'), now + 4_000)).toBeNull();
+      expect(loadPrepareState('fixture')).toMatchObject({ id, nudges: 1, blockSeenAt: new Date(now + 4_000).toISOString() });
+    });
+
+    test('right after a compaction, before any response, nothing is asked and the old state goes', () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 150_000)]);
+      expect(prepareResponse(payload('PostToolBatch'), now)).not.toBeNull();
+      // /compact ran: the boundary and its summary are the newest records.
+      appendRecords(transcript, [{ ...boundaryRecord(), timestamp: new Date(now + 60_000).toISOString() }, summaryRecord()]);
+      expect(prepareResponse(payload('UserPromptSubmit', { prompt: 'next' }), now + 120_000)).toBeNull();
+      expect(loadPrepareState('fixture')).toBeNull();
+      expect(readCompactAssistLog().length).toBe(1);
+      // The same with no state: a session opened on a transcript that ends on a compaction.
+      expect(prepareResponse(payload('UserPromptSubmit', { prompt: 'next' }), now + 130_000)).toBeNull();
+      expect(loadPrepareState('fixture')).toBeNull();
+    });
+
+    test('a block followed by megabytes of tool output is still seen, and not asked for again', () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 150_000)]);
+      expect(prepareResponse(payload('UserPromptSubmit', { prompt: 'next' }), now)).not.toBeNull();
+      const id = loadPrepareState('fixture')!.id;
+      // Claude writes the block first, then the turn reads a lot.
+      appendRecords(transcript, [{ ...assistantRecord(block(id, BODY), 151_000), timestamp: new Date(now + 3_000).toISOString() }]);
+      const output = JSON.stringify(toolResultRecord('z'.repeat(60_000))) + '\n';
+      for (let i = 0; i < 80; i++) appendFileSync(transcript, output, 'utf-8');
+      appendRecords(transcript, [{ ...assistantRecord('done reading', 152_000), timestamp: new Date(now + 9_000).toISOString() }]);
+      expect(statSync(transcript).size).toBeGreaterThan(4 * 1024 * 1024);
+
+      expect(prepareResponse(payload('UserPromptSubmit', { prompt: 'and then?' }), now + 10_000)).toBeNull();
+      expect(loadPrepareState('fixture')).toMatchObject({ id, nudges: 1, blockSeenAt: new Date(now + 10_000).toISOString() });
+    });
+
+    test('after three requests answered without the block, the prepare hook stops looking; the compaction still finds one', async () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 150_000)]);
+      let at = now;
+      for (let i = 0; i < MAX_NUDGES_PER_WINDOW; i++) {
+        expect(prepareResponse(payload('PostToolBatch'), at)).not.toBeNull();
+        at += 3_000;
+        appendRecords(transcript, [{ ...assistantRecord(`part ${i}`, 151_000 + i), timestamp: new Date(at).toISOString() }]);
+        at += 1_000;
+      }
+      expect(prepareResponse(payload('PostToolBatch'), at)).toBeNull();
+      const state = loadPrepareState('fixture')!;
+      expect(state).toMatchObject({ nudges: MAX_NUDGES_PER_WINDOW, gaveUpAt: new Date(at).toISOString() });
+      // A block that turns up later is not searched for after every tool batch...
+      appendRecords(transcript, [assistantRecord(block(state.id, BODY), 152_000)]);
+      expect(prepareResponse(payload('PostToolBatch'), at + 5_000)).toBeNull();
+      expect(loadPrepareState('fixture')!.blockSeenAt).toBeUndefined();
+      // ...but the compaction reads the whole window and passes it on.
+      expect((await composeCompactInstructions(payload('PreCompact', { trigger: 'auto' }), at + 6_000))?.source).toBe('model');
+    });
+
+    test('while another run of the session holds its state this one stays silent; a lock left behind is cleared', () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 150_000)]);
+      const lock = join(configDir, 'compact', 'fixture.json.lock');
+      mkdirSync(join(configDir, 'compact'), { recursive: true });
+      writeFileSync(lock, '', 'utf-8');
+      // Held by a run that is still going: nothing is asked and no state is written.
+      expect(prepareResponse(payload('PostToolBatch'), now)).toBeNull();
+      expect(loadPrepareState('fixture')).toBeNull();
+      expect(existsSync(lock)).toBe(true);
+      // Left behind a minute ago by a run that was killed: removed, and this run goes ahead.
+      const old = new Date(Date.now() - 60_000);
+      utimesSync(lock, old, old);
+      expect(prepareResponse(payload('PostToolBatch'), now)).not.toBeNull();
+      expect(existsSync(lock)).toBe(false);
+    });
+
+    test('project settings come from the folder the session started in, not from where it has moved to', () => {
+      enableInConfig();
+      const project = join(sandbox, 'project');
+      const subfolder = join(project, 'packages', 'web');
+      mkdirSync(join(project, '.claude'), { recursive: true });
+      mkdirSync(subfolder, { recursive: true });
+      writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ autoCompactWindow: 300_000 }), 'utf-8');
+      const fable = { model: 'claude-fable-5-2' };
+      writeTranscript(transcript, [
+        { ...userRecord('go'), cwd: project },
+        { ...assistantRecord('working', 240_000, fable), cwd: subfolder },
+      ]);
+      // The session has moved into a subfolder: the project's 300K window still applies.
+      const asked = prepareResponse(payload('PostToolBatch', { cwd: subfolder }), now);
+      expect(asked?.systemMessage).toContain('Claude Code compacts at about 267K');
+    });
+
+    test('when the auto-compact window is raised, Claude is asked again for the new point', () => {
+      enableInConfig();
+      writeFileSync(settingsPath, JSON.stringify({ autoCompactWindow: 400_000 }), 'utf-8');
+      const fable = { model: 'claude-fable-5-2' };
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 290_000, fable)]);
+      expect(prepareResponse(payload('PostToolBatch'), now)).not.toBeNull();
+      const firstId = loadPrepareState('fixture')!.id;
+      appendRecords(transcript, [assistantRecord(block(firstId, BODY), 292_000, fable)]);
+      expect(prepareResponse(payload('PostToolBatch'), now + 60_000)).toBeNull();
+
+      // /autocompact 900k: the compaction point is now 867K, far above the block.
+      writeFileSync(settingsPath, JSON.stringify({ autoCompactWindow: 900_000 }), 'utf-8');
+      appendRecords(transcript, [assistantRecord('more work', 500_000, fable)]);
+      expect(prepareResponse(payload('PostToolBatch'), now + 120_000)).toBeNull();
+      appendRecords(transcript, [assistantRecord('much more work', 690_000, fable)]);
+      const again = prepareResponse(payload('PostToolBatch'), now + 180_000);
+      expect(again?.systemMessage).toContain('Claude Code compacts at about 867K. Asked Claude to bring the compaction instructions up to date.');
+      expect(loadPrepareState('fixture')).toMatchObject({ previousId: firstId, trigger: 867_000 });
     });
 
     test('silent in a subagent, on /compact, on another event and without a transcript', () => {
@@ -707,7 +1024,21 @@ describe('compact assist in a sandbox', () => {
       expect(composed?.text.startsWith('Instructions for this compaction, written by Claude')).toBe(true);
       expect(composed?.text.endsWith(BODY)).toBe(true);
       expect(readCompactAssistLog()[0]).toMatchObject({ event: 'instructions', trigger: 'auto', source: 'model', tokens: 152_500 });
+      // The log keeps the text the compaction received.
+      expect(readCompactAssistLog()[0]!.text).toBe(composed!.text);
       expect(loadPrepareState('fixture')?.usedAt).toBe(new Date(now).toISOString());
+    });
+
+    test('the mark a compaction leaves is added to the state as it stands, not written over it', async () => {
+      enableInConfig();
+      savePrepareState('fixture', { ...stateFor('a1b2c3'), trigger: 167_000, scanFrom: 123, nudges: 2 });
+      writeTranscript(transcript, [userRecord('go'), assistantRecord(block('a1b2c3', BODY), 150_000)]);
+      await composeCompactInstructions(payload('PreCompact', { trigger: 'auto' }), now);
+      expect(loadPrepareState('fixture')).toEqual({
+        ...stateFor('a1b2c3'), trigger: 167_000, scanFrom: 123, nudges: 2, usedAt: new Date(now).toISOString(),
+      });
+      // No lock file is left behind.
+      expect(readdirSync(join(configDir, 'compact'))).toEqual(['fixture.json']);
     });
 
     test('while an up-to-date block is still to come, the earlier block is passed on; then the new one', async () => {
@@ -731,6 +1062,8 @@ describe('compact assist in a sandbox', () => {
       const composed = await composeCompactInstructions(payload('PreCompact', { trigger: 'manual', custom_instructions: null }), now);
       expect(composed?.source).toBe('model');
       expect(readCompactAssistLog()[0]).toMatchObject({ trigger: 'manual', source: 'model' });
+      // A /compact leaves no mark: when the person cancels it, the window goes on as before.
+      expect(loadPrepareState('fixture')?.usedAt).toBeUndefined();
     });
 
     test('adds nothing when /compact came with instructions of its own', async () => {
@@ -740,6 +1073,7 @@ describe('compact assist in a sandbox', () => {
       const composed = await composeCompactInstructions(payload('PreCompact', { trigger: 'manual', custom_instructions: 'keep the plan' }), now);
       expect(composed).toBeNull();
       expect(readCompactAssistLog()[0]).toMatchObject({ trigger: 'manual', source: 'user' });
+      expect(readCompactAssistLog()[0]!.text).toBeUndefined();
     });
 
     test('computes instructions when there is no block, no state, or the block is from an earlier window', async () => {
@@ -837,21 +1171,84 @@ describe('compact assist in a sandbox', () => {
       expect(run.stdout.trimEnd().endsWith(BODY)).toBe(true);
     });
 
-    test('auto-inject sends no advisory while compact assist is on', () => {
-      const hot = [userRecord('go'), assistantRecord('working', 160_000)];
-      writeTranscript(transcript, hot);
+    test('auto-inject stays silent only while compact assist is really preparing the compaction', () => {
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 160_000)]);
       mkdirSync(configDir, { recursive: true });
       const configPath = join(configDir, 'config.json');
+      // Each case is its own session, so no advisory is held back by the gap after another.
+      const advise = (session: string) => runHook('auto-inject', payload('UserPromptSubmit', { prompt: 'next', session_id: session }));
 
       writeFileSync(configPath, JSON.stringify({ autoInject: { enabled: true } }), 'utf-8');
-      const advised = runHook('auto-inject', payload('UserPromptSubmit', { prompt: 'next' }));
+      const advised = advise('case-off');
       expect(advised.exitCode).toBe(0);
       expect(advised.stdout).toContain('claude-crusts advisory');
 
+      // Switched on in crusts' config, but its hooks are not in settings.json: nothing prepares
+      // the compaction, so the advisory still speaks.
       writeFileSync(configPath, JSON.stringify({ autoInject: { enabled: true }, compactAssist: { enabled: true } }), 'utf-8');
-      expect(runHook('auto-inject', payload('UserPromptSubmit', { prompt: 'next' }))).toEqual({ exitCode: 0, stdout: '' });
-      // The session summary is still kept.
-      expect(readdirSync(join(configDir, 'sessions')).length).toBe(1);
+      expect(advise('case-no-hooks').stdout).toContain('claude-crusts advisory');
+
+      // Installed and on: silent, and the session summary is still kept.
+      writeFileSync(settingsPath, JSON.stringify(INSTALLED_HOOKS), 'utf-8');
+      expect(advise('case-on')).toEqual({ exitCode: 0, stdout: '' });
+      expect(readdirSync(join(configDir, 'sessions')).some((name) => name.includes('case-on'))).toBe(true);
+
+      // Auto-compaction off in Claude Code: nothing compacts by itself, so the person is told.
+      writeFileSync(settingsPath, JSON.stringify({ ...INSTALLED_HOOKS, autoCompactEnabled: false }), 'utf-8');
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 191_000)]);
+      expect(advise('case-auto-off').stdout).toContain('claude-crusts advisory');
+    });
+
+    test('compactAssistPrepares needs the switch, the request hook and auto-compaction', () => {
+      const autoOn = { compaction: { trigger: 167_000 } } as unknown as CrustsBreakdown;
+      const autoOff = { compaction: { trigger: null } } as unknown as CrustsBreakdown;
+      writeFileSync(settingsPath, JSON.stringify(INSTALLED_HOOKS), 'utf-8');
+      expect(compactAssistPrepares(autoOn, settingsPath)).toBe(false); // switched off
+      enableInConfig();
+      expect(compactAssistPrepares(autoOn, settingsPath)).toBe(true);
+      expect(compactAssistPrepares(autoOff, settingsPath)).toBe(false);
+      // The compaction's own hook alone asks Claude for nothing.
+      writeFileSync(settingsPath, JSON.stringify({ hooks: { PreCompact: INSTALLED_HOOKS.hooks.PreCompact } }), 'utf-8');
+      expect(compactAssistPrepares(autoOn, settingsPath)).toBe(false);
+      writeFileSync(settingsPath, '{ broken', 'utf-8');
+      expect(compactAssistPrepares(autoOn, settingsPath)).toBe(false);
+    });
+
+    test('two runs started at the same moment send one request', async () => {
+      enableInConfig();
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 150_000)]);
+      const start = (event: string) => Bun.spawn({
+        cmd: [process.execPath, 'src/index.ts', 'compact-prepare'],
+        cwd: repoRoot,
+        env: { ...process.env },
+        stdin: new TextEncoder().encode(JSON.stringify(payload(event, { prompt: 'next', tool_calls: [] }))),
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const runs = [start('UserPromptSubmit'), start('PostToolBatch'), start('PostToolBatch')];
+      const outputs = await Promise.all(runs.map((run) => new Response(run.stdout).text()));
+      expect(await Promise.all(runs.map((run) => run.exited))).toEqual([0, 0, 0]);
+      const asked = outputs.filter((out) => out !== '');
+      expect(asked.length).toBe(1);
+      expect(asked[0]).toContain(`id=\\"${loadPrepareState('fixture')!.id}\\"`);
+      expect(readCompactAssistLog().length).toBe(1);
+    });
+
+    test('hooks compact log --verbose adds the instructions a compaction received', () => {
+      enableInConfig();
+      savePrepareState('fixture', {
+        id: 'a1b2c3', issuedAt: '2026-11-19T11:50:00.000Z', tokens: 150_000, nudges: 1, lastNudgeAt: '2026-11-19T11:50:00.000Z',
+      });
+      writeTranscript(transcript, [userRecord('go'), assistantRecord(block('a1b2c3', BODY), 150_000)]);
+      runHook('compact-instructions', payload('PreCompact', { trigger: 'auto', custom_instructions: null }));
+      const log = (...args: string[]) => new TextDecoder().decode(Bun.spawnSync({
+        cmd: [process.execPath, 'src/index.ts', 'hooks', 'compact', 'log', ...args],
+        cwd: repoRoot, env: { ...process.env, NO_COLOR: '1' }, stdout: 'pipe', stderr: 'pipe',
+      }).stdout);
+      expect(log()).toContain("passed on Claude's instructions");
+      expect(log()).not.toContain(BODY);
+      expect(log('--verbose')).toContain(BODY);
+      expect((JSON.parse(log('--json')) as Array<{ text?: string }>)[0]!.text).toContain(BODY);
     });
   });
 
@@ -926,6 +1323,42 @@ describe('compact assist in a sandbox', () => {
       expect(loadCompactAssistConfig().enabled).toBe(false);
     });
 
+    test('when crusts\' own config cannot be written, nothing is installed', () => {
+      // The config folder is a file here, so nothing can be written into it.
+      writeFileSync(configDir, 'not a folder', 'utf-8');
+      const before = '{\n  "model": "fable"\n}\n';
+      writeFileSync(settingsPath, before, 'utf-8');
+      const out = printed(() => enableCompactAssist(settingsPath, ok));
+      expect(out).toContain('CRUSTS compact assist not enabled: its own config could not be written');
+      expect(out).not.toContain('CRUSTS compact assist enabled.');
+      expect(readFileSync(settingsPath, 'utf-8')).toBe(before);
+      expect(existsSync(backupsDir)).toBe(false);
+    });
+
+    test('when settings.json cannot be written, the switch is put back', () => {
+      const before = '{\n  "model": "fable"\n}\n';
+      writeFileSync(settingsPath, before, 'utf-8');
+      // The backup folder is a file here: no backup, so no write.
+      writeFileSync(backupsDir, 'not a folder', 'utf-8');
+      const out = printed(() => enableCompactAssist(settingsPath, ok));
+      expect(out).toContain('Could not back up');
+      expect(readFileSync(settingsPath, 'utf-8')).toBe(before);
+      expect(loadCompactAssistConfig().enabled).toBe(false);
+      expect(loadConfig().compactAssist).toBeUndefined();
+    });
+
+    test('disable switches the feature off even when its own config is all it can write', () => {
+      printed(() => enableCompactAssist(settingsPath, ok));
+      const installed = readFileSync(settingsPath, 'utf-8');
+      rmSync(backupsDir, { recursive: true, force: true });
+      writeFileSync(backupsDir, 'not a folder', 'utf-8');
+      const out = printed(() => disableCompactAssist(settingsPath));
+      expect(out).toContain('Could not back up');
+      expect(readFileSync(settingsPath, 'utf-8')).toBe(installed);
+      // The hooks are still there, and now stay silent.
+      expect(loadCompactAssistConfig().enabled).toBe(false);
+    });
+
     test('disable removes only its own entries and keeps marginTokens', () => {
       writeFileSync(settingsPath, JSON.stringify({
         hooks: {
@@ -971,6 +1404,20 @@ describe('describeLogEntry', () => {
     expect(describeLogEntry({ ts: 'T', sessionId: 'abcdef0123', event: 'instructions', trigger: 'manual', source: 'user', chars: 0 }))
       .toBe('T  abcdef01  manual compaction: added nothing: /compact came with instructions of its own');
   });
+
+  test('the verbose listing adds the instructions under their line', () => {
+    const entries = [
+      { ts: 'T2', sessionId: 'abcdef0123', event: 'instructions' as const, trigger: 'auto', source: 'model' as const, chars: 23, text: 'Heading\n\nKeep the plan.' },
+      { ts: 'T1', sessionId: 'abcdef0123', event: 'nudge' as const, trigger: 'PostToolBatch', tokens: 331_000 },
+    ];
+    const plain = printed(() => renderCompactAssistLog(entries, false));
+    expect(plain.split('\n').length).toBe(2);
+    expect(plain).not.toContain('Keep the plan.');
+    const verbose = printed(() => renderCompactAssistLog(entries, true));
+    expect(verbose).toContain('      Keep the plan.');
+    expect(verbose.split('\n')[0]).toBe(plain.split('\n')[0]!);
+    expect(printed(() => renderCompactAssistLog([], true))).toContain('No compact assist activity yet.');
+  });
 });
 
 describe('doctor: checkCompactAssist', () => {
@@ -981,7 +1428,8 @@ describe('doctor: checkCompactAssist', () => {
   };
 
   test('passes when not installed and when fully installed', () => {
-    expect(checkCompactAssist({}, context)).toMatchObject({ status: 'pass', detail: expect.stringContaining('Not installed (optional)') });
+    expect(checkCompactAssist({}, { ...context, enabled: false }))
+      .toMatchObject({ status: 'pass', detail: expect.stringContaining('Not installed (optional)') });
     const installed = checkCompactAssist(full, context);
     expect(installed.status).toBe('pass');
     expect(installed.detail).toContain('Auto-compact window: 400K for every model.');
@@ -1004,5 +1452,8 @@ describe('doctor: checkCompactAssist', () => {
     expect(checkCompactAssist(full, { ...context, autoCompactEnabled: false }))
       .toMatchObject({ status: 'warn', detail: expect.stringContaining('only a manual /compact') });
     expect(checkCompactAssist(null, context).status).toBe('warn');
+    // Switched on in crusts' config with no hook in settings.json: nothing is running.
+    expect(checkCompactAssist({}, context))
+      .toMatchObject({ status: 'warn', detail: expect.stringContaining('its hooks are not in settings.json') });
   });
 });

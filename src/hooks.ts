@@ -336,6 +336,38 @@ export function removeCommandHooks(settings: Record<string, unknown>, event: str
   return removed;
 }
 
+/** The command compact assist installs on UserPromptSubmit and PostToolBatch (see compact-assist.ts) */
+export const COMPACT_PREPARE_COMMAND = 'claude-crusts compact-prepare';
+
+/** The command compact assist installs on PreCompact */
+export const COMPACT_INSTRUCTIONS_COMMAND = 'claude-crusts compact-instructions';
+
+/** Which compact assist hooks a settings file holds. */
+export interface CompactAssistHooks {
+  /** `compact-instructions` on PreCompact */
+  instructions: boolean;
+  /** `compact-prepare` on UserPromptSubmit */
+  prompt: boolean;
+  /** `compact-prepare` on PostToolBatch (the mid-turn request) */
+  midTurn: boolean;
+}
+
+/**
+ * Find the compact assist hooks in parsed settings. It lives here, with the
+ * other hook entries, so the auto-inject hook can ask without loading
+ * compact-assist.ts.
+ *
+ * @param settings - Parsed settings.json contents
+ * @returns Which of the three entries are present
+ */
+export function detectCompactAssistHooks(settings: Record<string, unknown>): CompactAssistHooks {
+  return {
+    instructions: hasCommandHook(settings, 'PreCompact', COMPACT_INSTRUCTIONS_COMMAND),
+    prompt: hasCommandHook(settings, 'UserPromptSubmit', COMPACT_PREPARE_COMMAND),
+    midTurn: hasCommandHook(settings, 'PostToolBatch', COMPACT_PREPARE_COMMAND),
+  };
+}
+
 /** Where crusts' status hook sits in a settings file. */
 export interface StatusHookState {
   /** HOOK_COMMAND is configured on the Stop event (the current install) */

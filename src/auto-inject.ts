@@ -29,6 +29,7 @@ import { detectWaste, compactTargets } from './waste-detector.ts';
 import { loadAutoInjectConfig, loadAutocompactBufferTokens, loadCompactAssistConfig, recordInjection } from './config.ts';
 import { autocompactTrigger, AUTOCOMPACT_BUFFER_TOKENS } from './model-context.ts';
 import { CRUSTS_DIR } from './calibrator.ts';
+import { CLAUDE_SETTINGS_PATH, detectCompactAssistHooks, readSettingsForEdit } from './hooks.ts';
 import { recordSessionSummary } from './session-summary.ts';
 import type { CrustsBreakdown, WasteItem } from './types.ts';
 
@@ -406,6 +407,30 @@ export function buildUserNotice(breakdown: CrustsBreakdown, usagePercent: number
 }
 
 /**
+ * Whether compact assist (compact-assist.ts) is preparing this session's
+ * compactions, in which case no advisory is sent: the compaction is
+ * automatic and takes its instructions from Claude.
+ *
+ * That needs all three: the feature switched on in crusts' config, its
+ * request hook in settings.json, and auto-compaction on for this session.
+ * With auto-compaction off nothing compacts by itself and compact assist
+ * asks for nothing, so the advisory is the only notice the person gets;
+ * with the switch on but the hooks gone, compact assist is not running.
+ *
+ * @param breakdown - Live session breakdown
+ * @param settingsPath - Settings file to look in (default `~/.claude/settings.json`)
+ * @returns True when the advisory should stay silent
+ */
+export function compactAssistPrepares(breakdown: CrustsBreakdown, settingsPath: string = CLAUDE_SETTINGS_PATH): boolean {
+  if (!loadCompactAssistConfig().enabled) return false;
+  if (breakdown.compaction?.trigger === null) return false;
+  const read = readSettingsForEdit(settingsPath);
+  if (!read.ok) return false;
+  const hooks = detectCompactAssistHooks(read.settings);
+  return hooks.prompt || hooks.midTurn;
+}
+
+/**
  * Main entry point for the `claude-crusts auto-inject` command.
  *
  * Reads the hook payload, analyses the live session, decides whether to
@@ -450,10 +475,9 @@ export async function runAutoInject(): Promise<void> {
     const bufferTokens = loadAutocompactBufferTokens();
     const decision = shouldInject(breakdown, config, sessionId, Date.now(), bufferTokens);
     let advisoryAt: string | undefined;
-    // With compact assist on (compact-assist.ts) the compaction is automatic
-    // and takes its instructions from Claude, so there is no command to ask
-    // the person to run. The session summary below is still kept.
-    if (decision.inject && !loadCompactAssistConfig().enabled) {
+    // While compact assist prepares this session's compactions there is no
+    // command to ask the person to run. The session summary below is still kept.
+    if (decision.inject && !compactAssistPrepares(breakdown)) {
       const waste = detectWaste(messages, breakdown, configData);
       const text = buildInjectionText(breakdown, waste, decision.usagePercent);
       const top = compactTargets(waste);

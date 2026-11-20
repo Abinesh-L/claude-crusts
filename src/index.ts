@@ -39,7 +39,7 @@ import {
   disableCompactAssist,
   compactAssistStatus,
   readCompactAssistLog,
-  describeLogEntry,
+  renderCompactAssistLog,
   runCompactPrepare,
   runCompactInstructions,
 } from './compact-assist.ts';
@@ -627,7 +627,8 @@ autoInjectCmd
       console.log(JSON.stringify(entries, null, 2));
       return;
     }
-    renderInjectionLog(entries, Boolean(options.verbose));
+    // The top-level --verbose takes the flag wherever it is typed, so it is read from the merged options.
+    renderInjectionLog(entries, Boolean(options.verbose || globals.verbose));
   });
 
 program
@@ -660,7 +661,8 @@ compactAssistCmd
   .command('log')
   .description('Show what compact assist did (newest first) from ~/.claude-crusts/compact-assist.log')
   .option('--limit <n>', 'Only show the N most recent entries', '20')
-  .action((options: { limit: string }, cmd: Command) => {
+  .option('--verbose', 'Also print the instructions each compaction received', false)
+  .action((options: { limit: string; verbose: boolean }, cmd: Command) => {
     const globals = cmd.optsWithGlobals();
     const limit = parseInt(options.limit, 10);
     const entries = readCompactAssistLog(Number.isFinite(limit) && limit > 0 ? limit : undefined);
@@ -668,11 +670,8 @@ compactAssistCmd
       console.log(JSON.stringify(entries, null, 2));
       return;
     }
-    if (entries.length === 0) {
-      console.log(chalk.dim('  No compact assist activity yet.'));
-      return;
-    }
-    for (const entry of entries) console.log(`  ${describeLogEntry(entry)}`);
+    // The top-level --verbose takes the flag wherever it is typed, so it is read from the merged options.
+    renderCompactAssistLog(entries, Boolean(options.verbose || globals.verbose));
   });
 
 program

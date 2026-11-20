@@ -366,6 +366,21 @@ describe('writeInjectionLog / readInjectionLog', () => {
     const entries = readInjectionLog();
     expect(entries.map((e) => e.sessionId)).toEqual(['three', 'two', 'one']);
   });
+
+  test('`hooks auto-inject log --verbose` prints the advisory text (0.8.3: the flag used to be swallowed)', () => {
+    writeInjectionLog({ ts: '2026-01-01T00:00:00Z', sessionId: 'one', usagePercent: 81, reclaimableTokens: 1_200, advisoryText: 'ADVISORY-MARKER keep the plan' });
+    const log = (...args: string[]) => new TextDecoder().decode(Bun.spawnSync({
+      cmd: [process.execPath, 'src/index.ts', 'hooks', 'auto-inject', 'log', ...args],
+      cwd: join(import.meta.dir, '..'),
+      // A sandbox home and config folder, so nothing of the developer's own is read.
+      env: { ...process.env, NO_COLOR: '1', HOME: sandbox, USERPROFILE: sandbox, CRUSTS_CONFIG_DIR_OVERRIDE: join(sandbox, 'config') },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    }).stdout);
+    expect(log()).toContain('1 injection(s) shown.');
+    expect(log()).not.toContain('ADVISORY-MARKER');
+    expect(log('--verbose')).toContain('ADVISORY-MARKER keep the plan');
+  });
 });
 
 describe('0.8.1 advisory timing names the compaction that comes first', () => {
