@@ -43,7 +43,7 @@ import type {
 import { homedir } from 'os';
 import { resolveContextLimitWithSignal, resolveCompactionModel, latestCacheTtl, effectiveInput, cacheCreationTokens, modelFamily, tokenizerFactor } from './model-context.ts';
 import { describeThresholdOverrides } from './config.ts';
-import { detectClaudeCodeVersion } from './scanner.ts';
+import { detectClaudeCodeVersion, rewoundRecords } from './scanner.ts';
 import { resolveCoreSchemaTokens, deferredLoadCost, isMcpToolName, mcpServerName, compareVersions } from './built-in-tools.ts';
 
 /** Whether to print derivation debug info to stderr */
@@ -2952,6 +2952,7 @@ export function classifySession(
     },
     compaction,
     claudeMd: claudeMdFootprint(effectiveMessages, configData, currentFactor),
+    rewound: rewoundRecords(messages),
   };
 }
 

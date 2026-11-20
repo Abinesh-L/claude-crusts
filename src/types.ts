@@ -855,6 +855,24 @@ export interface CrustsBreakdown {
    * then sizes the files on disk.
    */
   claudeMd?: ClaudeMdFootprint;
+  /**
+   * The records the transcript still holds from before a rewind, which are
+   * not counted anywhere in this breakdown. Set by classifySession from
+   * `parseSession`'s result; absent when the transcript holds none.
+   */
+  rewound?: RewoundRecords;
+}
+
+/**
+ * Transcript records left out because the conversation moved back past
+ * them (a rewind, a prompt interrupted and edited, a return to an earlier
+ * branch). Claude Code keeps them in the file but no longer sends them.
+ */
+export interface RewoundRecords {
+  /** Analysed records left out */
+  records: number;
+  /** API responses among them */
+  responses: number;
 }
 
 /**

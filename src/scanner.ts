@@ -30,8 +30,11 @@ import type {
   SkillInfo,
   ConfigData,
   CompactionSettings,
+  RewoundRecords,
 } from './types.ts';
-import { CORE_TOOL_NAMES, LEGACY_CORE_SCHEMA_TOKENS, mcpServerName } from './built-in-tools.ts';
+import { findAbandoned, isTipCandidate } from './chain.ts';
+import type { ChainKind, ChainRecord } from './chain.ts';
+import { CORE_TOOL_NAMES, LEGACY_CORE_SCHEMA_TOKENS, mcpServerName, compareVersions } from './built-in-tools.ts';
 import { loadCoreSchemaOverride } from './calibrator.ts';
 import { IDLE_COMPACT_FLOOR_TOKENS, IDLE_COMPACT_MIN_TOKENS } from './model-context.ts';
 
@@ -280,6 +283,14 @@ const IDLE_COMPACTION_NOTICES: readonly string[] = ['Compacted while idle', 'Com
 const SYNTHETIC_MODEL = '<synthetic>';
 
 /**
+ * Oldest Claude Code whose transcripts the rewind rule (chain.ts) was checked
+ * on: the way records are linked back to this version, and Claude Code's own
+ * request records from 2.1.300. A transcript last written by an older
+ * version, or by none it names, is read top to bottom as before.
+ */
+export const REWIND_RULE_SINCE = '2.1.214';
+
+/**
  * Decide whether one parsed JSONL record takes part in context analysis.
  *
  * Keeps exactly the records that are part of the API conversation:
@@ -333,12 +344,17 @@ export function isAnalyzedRecord(parsed: Record<string, unknown>): boolean {
  * Code (as a Bash tool call), any messages appended to the JSONL during
  * the analysis itself are excluded.
  *
- * Two parse-time filters keep the result honest:
+ * Three parse-time filters keep the result honest:
  *   - Resume replays: resuming a session re-appends whole branches with
  *     their original `uuid`s (a compact_boundary plus hundreds of assistant
  *     records in real files). The first occurrence of a uuid wins; every
  *     later copy is skipped. Records without a uuid are never deduplicated.
  *   - Record selection: see `isAnalyzedRecord` for which types survive.
+ *   - Rewound-past records: a transcript is a tree (`parentUuid`), and what
+ *     the conversation moved back past stays in the file though it is no
+ *     longer sent. Those records are left out (see chain.ts), and
+ *     `rewoundRecords` says how many. `CRUSTS_INCLUDE_REWOUND=1` keeps them,
+ *     as 0.8.2 and earlier did.
  *
  * Malformed lines are skipped with a warning logged to stderr.
  *
@@ -356,7 +372,16 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
   const snapshotSize = statSync(filePath).size;
 
   const messages: SessionMessage[] = [];
-  const seenUuids = new Set<string>();
+  // Every record with a uuid, analysed or not, for the walk that finds the
+  // rewound-past records: its links, and its place in `messages` (-1 when
+  // it is not analysed). `tip` is the newest record the conversation can
+  // end on.
+  const chain: ChainRecord[] = [];
+  const chainIndex = new Map<string, number>();
+  const messageAt: number[] = [];
+  let tip = -1;
+  // The Claude Code version that wrote the newest record naming one.
+  let latestVersion: string | undefined;
   let lineNumber = 0;
   let skippedLines = 0;
   // The latest compaction boundary still waiting for its idle notice, if any.
@@ -383,11 +408,25 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
     try {
       const parsed = JSON.parse(line) as Record<string, unknown>;
 
+      if (typeof parsed.version === 'string' && parsed.version.length > 0) latestVersion = parsed.version;
+
       // Resume replays: first occurrence of a uuid wins, later copies skipped.
       const uuid = parsed.uuid;
+      let chainAt = -1;
       if (typeof uuid === 'string' && uuid.length > 0) {
-        if (seenUuids.has(uuid)) continue;
-        seenUuids.add(uuid);
+        const seenAt = chainIndex.get(uuid);
+        if (seenAt !== undefined) {
+          // A resume that replays the branch it loaded leaves the
+          // conversation standing where the replay ends, not on the newest
+          // new record. Nothing is judged until a new record follows.
+          if (isTipCandidate(chain[seenAt]!)) tip = -1;
+          continue;
+        }
+        chainAt = chain.length;
+        chainIndex.set(uuid, chainAt);
+        chain.push(toChainRecord(parsed, uuid));
+        messageAt.push(-1);
+        if (isTipCandidate(chain[chainAt]!)) tip = chainAt;
       }
 
       // An idle compaction is followed by Claude Code's informational notice;
@@ -403,6 +442,7 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
 
       const message = parsed as unknown as SessionMessage;
       if (message.type === 'system' && message.subtype === 'compact_boundary') openBoundary = message;
+      if (chainAt >= 0) messageAt[chainAt] = messages.length;
       messages.push(message);
     } catch {
       skippedLines++;
@@ -415,7 +455,87 @@ export async function parseSession(filePath: string): Promise<SessionMessage[]> 
     );
   }
 
-  return messages;
+  return withoutRewound(messages, chain, messageAt, tip, latestVersion);
+}
+
+/** What `parseSession` left out of each transcript it returned, by the returned array */
+const REWOUND = new WeakMap<SessionMessage[], RewoundRecords>();
+
+/**
+ * The records `parseSession` left out of a transcript because the
+ * conversation moved back past them.
+ *
+ * @param messages - An array `parseSession` returned (a copy or slice has no entry)
+ * @returns The counts, or undefined when nothing was left out
+ */
+export function rewoundRecords(messages: SessionMessage[]): RewoundRecords | undefined {
+  return REWOUND.get(messages);
+}
+
+/**
+ * Describe one parsed record for the chain walk (see chain.ts).
+ *
+ * @param parsed - The parsed JSONL record
+ * @param uuid - Its uuid
+ * @returns The record's links and kind
+ */
+function toChainRecord(parsed: Record<string, unknown>, uuid: string): ChainRecord {
+  const message = parsed.message as { id?: unknown; content?: unknown } | undefined;
+  let kind: ChainKind = 'other';
+  let group: string | null = null;
+  if (parsed.type === 'assistant') {
+    kind = 'assistant';
+    if (typeof message?.id === 'string' && message.id) group = `id:${message.id}`;
+    else if (typeof parsed.requestId === 'string' && parsed.requestId) group = `req:${parsed.requestId}`;
+  } else if (parsed.type === 'user') {
+    const content = message?.content;
+    const hasToolResult = Array.isArray(content)
+      && content.some((block) => (block as { type?: unknown } | null)?.type === 'tool_result');
+    if (hasToolResult) kind = 'tool-result';
+    else kind = parsed.isMeta === true || parsed.isCompactSummary === true ? 'user-other' : 'prompt';
+  } else if (parsed.type === 'system' && parsed.subtype === 'compact_boundary') {
+    kind = 'boundary';
+  }
+  const parentUuid = typeof parsed.parentUuid === 'string' && parsed.parentUuid.length > 0 ? parsed.parentUuid : null;
+  return { uuid, parentUuid, sidechain: parsed.isSidechain === true, kind, group };
+}
+
+/**
+ * Leave out the analysed records the conversation moved back past.
+ *
+ * @param messages - Analysed records, in file order
+ * @param chain - Every uuid-bearing record of the file
+ * @param messageAt - For each chain record, its index in `messages` or -1
+ * @param tip - Index in `chain` of the newest record the conversation can end on
+ * @param version - Claude Code version that wrote the transcript last, if known
+ * @returns `messages` itself when nothing is left out, else a new array
+ */
+function withoutRewound(
+  messages: SessionMessage[],
+  chain: ChainRecord[],
+  messageAt: number[],
+  tip: number,
+  version: string | undefined,
+): SessionMessage[] {
+  const keepAll = process.env.CRUSTS_INCLUDE_REWOUND;
+  if (keepAll !== undefined && !/^(0|false|no|off)$/i.test(keepAll)) return messages;
+  // NaN (no version, or one that does not parse) fails the comparison too.
+  if (version === undefined || !(compareVersions(version, REWIND_RULE_SINCE) >= 0)) return messages;
+
+  const dropped = new Set<number>();
+  const responses = new Set<string>();
+  for (const at of findAbandoned(chain, tip)) {
+    const index = messageAt[at]!;
+    if (index < 0) continue;
+    dropped.add(index);
+    const record = chain[at]!;
+    if (record.kind === 'assistant' && record.group !== null) responses.add(record.group);
+  }
+  if (dropped.size === 0) return messages;
+
+  const kept = messages.filter((_, index) => !dropped.has(index));
+  REWOUND.set(kept, { records: dropped.size, responses: responses.size });
+  return kept;
 }
 
 /**

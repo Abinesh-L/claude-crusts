@@ -201,6 +201,12 @@ export function renderAnalysis(
     const compLabel = `  ${compCount} compaction(s) detected — showing current context`;
     console.log(chalk.bold('\u2551') + chalk.yellow(compLabel.padEnd(62)) + chalk.bold('\u2551'));
   }
+  if (breakdown.rewound) {
+    // Records the conversation moved back past: in the file, no longer sent.
+    const { records, responses } = breakdown.rewound;
+    const rewoundLabel = `  Rewound: ${records} record(s) left out (${responses} response(s))`;
+    console.log(chalk.bold('\u2551') + chalk.dim(rewoundLabel.padEnd(62)) + chalk.bold('\u2551'));
+  }
   console.log(chalk.bold('\u2560' + '\u2550'.repeat(62) + '\u2563'));
 
   // Category breakdown (primary view: current context if compacted)
