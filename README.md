@@ -103,6 +103,9 @@ Three commands cover 90% of day-to-day use. You can stop reading right there if 
 #    /compact focus command, shows you a one-line notice with it, and
 #    Claude surfaces it in its reply. You run it.
 claude-crusts hooks auto-inject enable
+#    Or hands-free: let Claude Code's own automatic compaction follow
+#    instructions Claude writes for it. Nothing to run.
+claude-crusts hooks compact enable
 
 # 2. ACTIVE FIX: Read deny rules in .claude/settings.local.json that make
 #    Claude Code refuse to read noise paths, written for you.
@@ -165,6 +168,7 @@ Fully offline. Zero API calls. Zero token cost.
 
 **Core capabilities:**
 - **Auto-inject** — `hooks auto-inject enable` installs a hook that writes a session-specific `/compact focus` command when the window nears Claude Code's auto-compaction trigger (or your configured threshold). You see a one-line notice with the command, and Claude surfaces it in its next reply. You run it, context drops. Every fire logged to `~/.claude-crusts/auto-inject.log` for audit.
+- **Compact assist**: `hooks compact enable` makes Claude Code's automatic compactions follow instructions written for the conversation. Ahead of the compaction Claude is asked, in the middle of a turn if need be, to write what the summary must keep; the compaction receives it and the work carries on. Nothing to type. Every request and compaction is logged to `~/.claude-crusts/compact-assist.log`.
 - **Active optimization**: `optimize --apply` adds Read deny rules to the project's `.claude/settings.local.json`, so Claude Code refuses to read the noise paths a session read (`node_modules/`, `dist/`, lock files and so on), with confirmation prompts and backups under `~/.claude-crusts/backups/`.
 - **6-category context breakdown** — Conversation, Retrieved, User, System, Tools, State/Memory. See exactly where your tokens are going.
 - **Waste detection**: duplicate file reads, unused tool schemas, stale content, resolved exchanges, cache re-writes (the cache expired or the prompt prefix changed, so an already-cached conversation was written again), oversized CLAUDE.md files, unused tool results.
@@ -182,11 +186,11 @@ Fully offline. Zero API calls. Zero token cost.
 - [Quick Start](#quick-start) — every command in one glance
 - [Use inside Claude Code](#use-inside-claude-code) — `/crusts` slash command
 
-**CLI reference** (all 23 commands)
+**CLI reference** (all 24 commands)
 - Interactive: [`tui`](#claude-crusts-tui-session-id)
 - Analysis: [`analyze`](#claude-crusts-analyze-session-id) · [`waste`](#claude-crusts-waste-session-id) · [`fix`](#claude-crusts-fix-session-id) · [`optimize`](#claude-crusts-optimize-session-id) · [`models`](#claude-crusts-models-session-id) · [`timeline`](#claude-crusts-timeline-session-id) · [`lost`](#claude-crusts-lost-session-id) · [`diff`](#claude-crusts-diff-session-id---from-n---to-n) · [`compare`](#claude-crusts-compare-session-a-session-b) · [`trend`](#claude-crusts-trend) · [`status`](#claude-crusts-status-session-id)
 - Live: [`watch`](#claude-crusts-watch-session-id) · [`report`](#claude-crusts-report-session-id) · [`list`](#claude-crusts-list)
-- Auto-fix + active rules: [`hooks auto-inject`](#claude-crusts-hooks-auto-inject-subcommand) · [`optimize --apply`](#claude-crusts-optimize-session-id)
+- Auto-fix + active rules: [`hooks auto-inject`](#claude-crusts-hooks-auto-inject-subcommand) · [`hooks compact`](#claude-crusts-hooks-compact-enabledisablestatuslog) · [`optimize --apply`](#claude-crusts-optimize-session-id)
 - Claude Code integration: [`hooks`](#claude-crusts-hooks-enabledisablestatus) · [`statusline`](#claude-crusts-statusline-installuninstallstatus) · [`calibrate`](#claude-crusts-calibrate)
 - Install management: [`doctor`](#claude-crusts-doctor)
 - Measurement harness: [`bench compact`](#claude-crusts-bench-compact-session-id) · [`bench compare`](#claude-crusts-bench-compare-ajson-bjson) · [`bench reextract`](#claude-crusts-bench-reextract-resultjson)
@@ -305,6 +309,7 @@ Start with the TUI — the other commands are here for scripting, CI, and power 
 ```bash
 # Friction reducers (install once, benefit every session):
 claude-crusts hooks auto-inject enable        # self-healing context
+claude-crusts hooks compact enable             # automatic compactions follow instructions Claude writes
 claude-crusts optimize --apply                 # writes Read deny rules
 claude-crusts statusline install               # ambient health glyph
 
@@ -331,7 +336,7 @@ claude-crusts bench compact                    # tail JSONL, capture before/afte
 claude-crusts bench compare a.json b.json      # diff two bench results
 
 # Management:
-claude-crusts doctor                           # install sanity check (10 checks)
+claude-crusts doctor                           # install sanity check (11 checks)
 claude-crusts hooks enable                     # one-line health after every response
 ```
 
@@ -353,7 +358,7 @@ This works automatically when you clone or install claude-crusts, because the sl
 |--|--|--|
 | **Best for** | Quick check + immediate action | Deep analysis, monitoring, forensics |
 | **Token cost** | Uses some context tokens for Claude to process the JSON | Zero — doesn't touch your session |
-| **Features** | Analyze + actionable advice | All 20+ commands: tui, analyze, waste, fix, optimize (+apply), models, doctor, diff, compare, timeline, lost, watch, trend, report, calibrate, bench, hooks, hooks auto-inject, statusline, status |
+| **Features** | Analyze + actionable advice | All 20+ commands: tui, analyze, waste, fix, optimize (+apply), models, doctor, diff, compare, timeline, lost, watch, trend, report, calibrate, bench, hooks, hooks auto-inject, hooks compact, statusline, status |
 | **When to use** | Mid-session: "should I compact?" | Separate terminal: detailed views, live monitoring, past session forensics |
 
 Use `/crusts` when you want a quick answer without leaving your session. Use the CLI when you want the full picture without spending tokens on it.
@@ -575,7 +580,7 @@ The `analyze` header gets a `(switched from claude-sonnet-4-6)` hint whenever th
 
 ### `claude-crusts doctor`
 
-Sanity-check your install. Runs 10 checks (crusts version, Claude Code install, settings.json validity, session discovery, transcript retention, hook and statusline presence, calibration data, trend history, backup dir writability) and reports a `pass | warn | fail` verdict.
+Sanity-check your install. Runs 11 checks (crusts version, Claude Code install, settings.json validity, session discovery, transcript retention, hook, compact assist and statusline presence, calibration data, trend history, backup dir writability) and reports a `pass | warn | fail` verdict.
 
 Transcript retention warns when `cleanupPeriodDays` in `~/.claude/settings.json` is unset or under 90: Claude Code deletes transcripts older than that (30 days by default), and crusts cannot analyze a session without its transcript. Set `"cleanupPeriodDays": 365`. Before Claude Code 2.1.310 a value of about 100 million days or more made background cleanup delete recent files, such as pasted images; ordinary long retention such as 3650 was never affected. The hook check warns when the status hook from 0.8.1 or earlier, which never showed anything, is still installed, and when the installed hook's command would fail (`claude-crusts` missing from PATH, or older than 0.8.2).
 
@@ -586,12 +591,13 @@ claude-crusts doctor
 ```
   CRUSTS Doctor
   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  ✓ pass  claude-crusts version         0.8.2
+  ✓ pass  claude-crusts version         0.8.3
   ✓ pass  Claude Code install           Found ~/.claude
   ✓ pass  Claude Code settings          settings.json parses cleanly.
   ✓ pass  Session discovery             Found 12 session(s)
   ! warn  Transcript retention          cleanupPeriodDays is not set, so Claude Code deletes transcripts older than 30 days ...
   ✓ pass  Hook integration              CRUSTS Stop hook installed (context health after each response).
+  ✓ pass  Compact assist                Not installed (optional). Run `claude-crusts hooks compact enable` ...
   ✓ pass  Statusline integration        CRUSTS statusline installed
   ! warn  Calibration data              No calibration saved.
   ✓ pass  Trend history                 42 record(s), 12,276 bytes
@@ -599,6 +605,8 @@ claude-crusts doctor
   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   Finished with warnings.
 ```
+
+The compact assist check warns when its hooks are only partly installed, when they are installed but switched off, when their command would fail (`claude-crusts` missing from PATH, or older than 0.8.3), and when auto-compaction is off in Claude Code, in which case only a manual `/compact` receives the instructions.
 
 Exits non-zero on `fail`, so it's safe to wire into CI or a shell rc.
 
@@ -829,6 +837,35 @@ Tune via `~/.claude-crusts/config.json` (`threshold` is optional; when present i
 - Only emits when the threshold is crossed — quiet on healthy sessions.
 - Every injection logged for audit — `hooks auto-inject log` shows what the hook said, when, and at what usage percent.
 
+### `claude-crusts hooks compact enable|disable|status|log`
+
+**Automatic compactions that follow instructions written for the conversation.** Claude Code compacts a conversation by itself when it reaches the auto-compact window, and that automatic pass uses a fixed summary prompt that knows nothing about your work. Claude Code's hooks reference says a PreCompact hook's output becomes the instructions for the compaction summary, for automatic compactions too. Compact assist uses that:
+
+1. Ahead of the compaction, crusts asks Claude to write a `<compact-instructions>` block in its next reply: the current task and its next step, decisions that are settled, your standing rules and latest request, the files and commands in use, what each background agent or command still running is for, and what can be dropped. The request arrives when you submit a prompt or after a batch of tool calls, so it also reaches Claude in the middle of a long turn. You see a one-line notice, and the block appears in Claude's reply.
+2. When Claude Code compacts, crusts hands it the newest block Claude wrote for this window. If there is none (the window jumped past the request points in one step, or Claude did not write it), crusts hands over instructions computed from the transcript: general guidance plus the files whose repeated or outdated reads it measured.
+
+Nothing needs typing, and the work carries on after the compaction as it does today. A plain `/compact` gets the same instructions; a `/compact` with instructions of your own is left alone.
+
+**You choose when Claude Code compacts.** That stays Claude Code's own setting: run `/autocompact 400k` inside Claude Code to compact at about 400K tokens (100k is the minimum), or set `autoCompactWindow` in `~/.claude/settings.json`. Without it, compaction runs near the top of the window (about 967K on a 1M window). crusts never runs `/compact`, never blocks a compaction and does not change that setting.
+
+**When Claude is asked.** Near the compaction point: within `max(20K, 10% of the auto-compact window)` tokens of it (`compactAssist.marginTokens` in `~/.claude-crusts/config.json` changes that). Windows of 200K tokens and up are also asked earlier, at about 80% of the window less a margin, because Claude Code can start writing the summary in the background before the compaction point and asks for the instructions at that moment. Near the compaction point Claude is then asked once more for an up-to-date block, unless a compaction has already taken the first one. If a reply comes without the block, the request is repeated, up to three times.
+
+```bash
+claude-crusts hooks compact enable     # install the three hooks (PreCompact, UserPromptSubmit, PostToolBatch)
+claude-crusts hooks compact disable    # remove them
+claude-crusts hooks compact status     # install state, the auto-compact window, last activity
+claude-crusts hooks compact log        # every request and every compaction's instructions, newest first
+```
+
+**What to know:**
+- Opt-in, and it needs `claude-crusts` 0.8.3 or later on your PATH (Claude Code runs hooks by name).
+- Whether the block gets written depends on the model. On live runs with Claude Code 2.1.329, Fable 5.2 wrote it every time it was asked, and the automatic compaction used it. Sonnet 5.5 did not write it, and its compactions got the computed instructions.
+- The request after tool batches (PostToolBatch) is installed only when the Claude Code on your PATH is 2.1.101 or later. Before that version an event name Claude Code did not know made it ignore the whole settings file (its changelog). Without it, Claude is asked on prompts only.
+- The hook that runs after every tool batch reads only the end of the transcript and takes about 80 ms.
+- While compact assist is on, the auto-inject advisory is not sent: there is no command left for you to run. Session summaries are still kept.
+- Compactions inside subagents do not get the instructions, and a window set for one launch with `claude --autocompact` is invisible to crusts.
+- `enable` and `disable` back up settings.json first, change only crusts' own entries, and leave a settings.json that does not parse untouched. Every request and every compaction is logged to `~/.claude-crusts/compact-assist.log`.
+
 ### `claude-crusts statusline install|uninstall|status`
 
 Ambient one-character context-health glyph in Claude Code's statusline. When installed, a colored `●` + percentage (e.g. `● 42%`) renders in the statusline on every refresh — green < 50%, yellow < 70%, red < 85%, bright-red ≥ 85%.
@@ -839,7 +876,7 @@ claude-crusts statusline uninstall   # remove CRUSTS entry (safely; won't clobbe
 claude-crusts statusline status      # check if installed
 ```
 
-Install refuses to overwrite an existing `statusLine` configured by something else. The runtime command itself (`claude-crusts statusline`) reads Claude Code's JSON payload from stdin and swallows all errors — a broken statusline never blocks Claude Code.
+Install refuses to overwrite an existing `statusLine` configured by something else. `install` and `uninstall` back up settings.json to `~/.claude-crusts/backups/` before writing and leave a settings.json that does not parse untouched. The runtime command itself (`claude-crusts statusline`) reads Claude Code's JSON payload from stdin and swallows all errors: a broken statusline never blocks Claude Code.
 
 ### `claude-crusts bench compact [session-id]`
 
@@ -937,6 +974,8 @@ CRUSTS reads Claude Code's session files directly from disk. **No API calls. No 
 5. Recommendations tell you exactly what to do: which files to stop re-reading, when to `/compact`, and content-based focus hints for what to preserve
 
 **Past sessions work.** Claude Code forgets everything when a session ends. The JSONL files remain on disk permanently. CRUSTS can analyze sessions from days or weeks ago — useful for understanding why a past session hit compaction unexpectedly or consumed more tokens than expected.
+
+**Rewound conversation is left out.** A transcript is a tree: every record names its parent. After a rewind, a prompt you interrupted and edited, or a return to an earlier point, the records left behind stay in the file, but Claude Code no longer sends them. CRUSTS follows the chain from the newest record and leaves the rest out, keeping what is sent although it is off that chain (the other lines of a response that made parallel tool calls and their results, attachments, the records around a compaction). `analyze` says how much it left out ("Rewound: 201 record(s) left out (36 response(s))"). The rule is CRUSTS' own; it was checked against the requests Claude Code itself records on 6,681 requests in 8 sessions, where it leaves out nothing that was sent. Set `CRUSTS_INCLUDE_REWOUND=1` to count everything, as 0.8.2 did.
 
 **System prompt is read from the session, or derived.** Claude Code injects its own system prompt at the API level. From Claude Code 2.1.268 a transcript records a copy by default (`prompt_snapshot`; bare mode records none unless you pass `--system-prompt-snapshot on`), and CRUSTS sizes that copy like any other text. For sessions without one it derives the size from an anchor turn, the first turn whose whole window the transcript records (the session's first response, or for a continued session the first response after the compaction it opens with), as that turn's API token count minus all known components (CLAUDE.md, core tool schemas, memory, skills, and every recorded message and attachment before it). The result is capped by the smallest window the session ever sent, since every request carries it. Skills are read from the session's own skill listing when present, falling back to `~/.claude/skills/` and installed plugins. Different sessions with different setups produce different derived values.
 
@@ -1099,6 +1138,8 @@ CRUSTS produces estimates — like `/context` itself, which Claude Code labels "
 - CLAUDE.md split recommendations use estimated line ranges
 - Token estimation is calibrated for code-heavy sessions — pure English conversation sessions may vary
 - Right after a compaction, crusts does not itemize some of what Claude Code sends again (the skills listing, among others), so the buckets of a few such views stay unreconciled and do not add up to TOTAL (4 of 48 views right after `/compact` on the author's sessions)
+- Rewinds: an interrupted prompt that Claude Code removed without re-linking the records after it is still counted (seen once); branches left before the newest compaction stay in the timeline and lifetime figures; between a rewind and the next record the file shows nothing new, so the first hook after a rewind sees the old window; `models` and the cache re-write rule no longer see the requests of an abandoned branch, although they were made; with two live branches in one file CRUSTS follows the newest record. Transcripts last written by a Claude Code older than 2.1.214 are read without the rule
+- Compact assist depends on the model writing the block (Fable 5.2 did on live runs, Sonnet 5.5 did not); its second request and the start of a background summary are covered by tests, not by a live run
 
 For ground truth comparison, run `claude-crusts calibrate` and paste your `/context` output.
 
@@ -1151,6 +1192,8 @@ scanner.ts -> classifier.ts -> waste-detector.ts -> recommender.ts -> renderer.t
                                                                      cache-rewrites.ts
                                                                      session-summary.ts
                                                                      completion.ts
+                                                                     chain.ts
+                                                                     compact-assist.ts
 ```
 
 Supporting: `types.ts`, `built-in-tools.ts`, `version.ts`.

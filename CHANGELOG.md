@@ -10,6 +10,120 @@ summarised in the README and the GitHub release pages.
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-11-19
+
+claude-crusts 0.8.3 stops counting conversation that was rewound away, and
+adds compact assist: Claude Code's automatic compactions can follow
+instructions Claude writes for them, with nothing typed.
+
+### Added
+
+- Compact assist (`claude-crusts hooks compact enable`). Claude Code
+  compacts a conversation by itself when it reaches the auto-compact window,
+  with a fixed summary prompt that knows nothing about the conversation. Its
+  hooks reference says a PreCompact hook's output becomes the instructions
+  for the compaction summary, for automatic compactions too. crusts now
+  supplies them in two steps:
+  - Ahead of the compaction, a hook asks Claude to write a
+    `<compact-instructions>` block in its next reply: the current task and
+    its next step, decisions that are settled, the person's rules and latest
+    request, files and commands in use, what each background agent or
+    command still running is for, and what can be dropped. It runs when a
+    prompt is submitted and after each batch of tool calls, so it reaches
+    Claude in the middle of a long turn. It reads only the end of the
+    transcript and takes about 80 ms.
+  - When Claude Code compacts, a second hook hands it the newest block
+    Claude wrote for this window. Without one it hands over instructions
+    computed from the transcript: general guidance plus the files whose
+    repeated or outdated reads crusts measured. A plain `/compact` gets the
+    same; a `/compact` with instructions of its own is left alone.
+
+  When Claude Code compacts stays its own setting: `/autocompact 400k`
+  inside Claude Code compacts at about 400K tokens (100k is the minimum).
+  crusts never runs `/compact`, never blocks a compaction and does not
+  change that setting. Claude is asked within `max(20K, 10% of the
+  auto-compact window)` tokens of the compaction point
+  (`compactAssist.marginTokens` in config.json). Windows of 200K tokens and
+  up are also asked earlier, at about 80% of the window less a margin:
+  Claude Code can start writing the summary in the background before the
+  compaction point (one of the author's compactions carries
+  `precomputed: true`) and asks for the instructions at that moment. Near
+  the compaction point Claude is then asked once more for an up-to-date
+  block, unless a compaction has already taken the first one. A reply
+  without the block gets a repeated request, up to three times.
+
+  On live runs with Claude Code 2.1.329, Fable 5.2 wrote the block every
+  time it was asked, the automatic compaction received it and the work
+  carried on. Sonnet 5.5 did not write it, and its compactions got the
+  computed instructions. The second request and the start of a background
+  summary are covered by tests, not by a live run.
+
+  `hooks compact status` shows the install state and the auto-compact
+  window, and `hooks compact log` lists every request and every
+  compaction's instructions (`~/.claude-crusts/compact-assist.log`).
+  The hook that runs after tool batches (PostToolBatch) is installed only
+  when the Claude Code on PATH is 2.1.101 or later: before that version an
+  event name it did not know made Claude Code ignore the whole settings file
+  (its changelog). `enable` needs `claude-crusts` 0.8.3 or later on PATH,
+  backs up settings.json, and leaves a file that does not parse untouched.
+- `analyze` says what it left out after a rewind, "Rewound: 201 record(s)
+  left out (36 response(s))", and `analyze --json` carries the two counts
+  as `breakdown.rewound`.
+
+### Fixed
+
+- Conversation that was rewound away is no longer counted. A transcript is
+  a tree: every record names its parent, and after a rewind, a prompt that
+  was interrupted and edited, or a return to an earlier point, the records
+  left behind stay in the file while Claude Code stops sending them. crusts
+  read the file top to bottom and counted them. It now follows the chain
+  from the newest record and leaves out what was left behind, keeping the
+  records that are sent although they are off that chain: the other lines
+  of a response that made parallel tool calls and their results,
+  attachments, and the records around a compaction. The rule is crusts'
+  own, derived from the author's transcripts, and was checked against the
+  requests Claude Code itself records (2.1.300 and later: which messages
+  each request kept). On 6,681 requests in 8 sessions it leaves out nothing
+  that was sent, and still counts 274 items that were gone, against 4,862
+  before. At a real rewind where `/context` showed 312,300 tokens, 0.8.2
+  reported 392,949 and 0.8.3 reports 312,638. Sessions without a rewind
+  read as before, and parsing takes the same time. `CRUSTS_INCLUDE_REWOUND=1`
+  turns the rule off.
+- `statusline install` and `statusline uninstall` no longer destroy a
+  settings.json that does not parse: `install` rewrote such a file as the
+  statusLine entry alone. Both now leave it untouched, back settings.json
+  up to `~/.claude-crusts/backups/` before every write, and keep every
+  other key.
+
+### Changed
+
+- `doctor` runs 11 checks: the new Compact assist check warns when its
+  hooks are only partly installed, switched off, unable to run, or when
+  auto-compaction is off in Claude Code.
+- While compact assist is on, the auto-inject advisory is not sent: the
+  compaction is automatic and guided, so there is no command left for the
+  person to run. Session summaries are still kept.
+- Transcripts last written by a Claude Code older than 2.1.214, and
+  transcripts that end on a replayed copy of an earlier branch, are read
+  as in 0.8.2: the rewind rule was checked on 2.1.214 to 2.1.328.
+
+### Known limits
+
+- An interrupted prompt that Claude Code removed without re-linking the
+  records after it is still counted (seen once).
+- Branches left before the newest compaction stay in the timeline and in
+  lifetime figures; the live window is what the rule corrects.
+- Between a rewind and the next record the file shows nothing new, so the
+  first hook after a rewind still sees the old window.
+- `models` and the cache re-write rule no longer see the requests of an
+  abandoned branch, although those requests were made.
+- When two branches of one file stay live (two panes on one session),
+  crusts follows the one with the newest record.
+- Compact assist depends on the model writing the block; compactions
+  inside subagents do not get the instructions; a window set for one
+  launch with `claude --autocompact` is invisible to crusts, so its
+  request points follow the settings files and environment instead.
+
 ## [0.8.2] - 2026-10-24
 
 claude-crusts 0.8.2 reads more of what the session itself recorded, and
@@ -414,7 +528,8 @@ files and fixes the accounting errors they caused.
 - The 1K-15K acceptance cap on the derived internal system prompt,
   replaced by a relative bound.
 
-[Unreleased]: https://github.com/Abinesh-L/claude-crusts/compare/v0.8.2...HEAD
+[Unreleased]: https://github.com/Abinesh-L/claude-crusts/compare/v0.8.3...HEAD
+[0.8.3]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.3
 [0.8.2]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.2
 [0.8.1]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.1
 [0.8.0]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.0
