@@ -31,26 +31,37 @@ instructions Claude writes for them, with nothing typed.
     command still running is for, and what can be dropped. It runs when a
     prompt is submitted and after each batch of tool calls, so it reaches
     Claude in the middle of a long turn. It reads only the end of the
-    transcript and takes about 80 ms.
+    transcript and took about 60 ms on a 342 MB one, nearly all of it the
+    process starting.
   - When Claude Code compacts, a second hook hands it the newest block
     Claude wrote for this window. Without one it hands over instructions
-    computed from the transcript: general guidance plus the files whose
-    repeated or outdated reads crusts measured. A plain `/compact` gets the
-    same; a `/compact` with instructions of its own is left alone.
+    computed from the transcript: general guidance plus up to three files
+    whose repeated or outdated reads crusts measured. A plain `/compact`
+    gets the same; a `/compact` with instructions of its own is left alone.
 
   When Claude Code compacts stays its own setting: `/autocompact 400k`
-  inside Claude Code compacts at about 400K tokens (100k is the minimum).
-  crusts never runs `/compact`, never blocks a compaction and does not
-  change that setting. Claude is asked within `max(20K, 10% of the
-  auto-compact window)` tokens of the compaction point
-  (`compactAssist.marginTokens` in config.json). Windows of 200K tokens and
-  up are also asked earlier, at about 80% of the window less a margin:
-  Claude Code can start writing the summary in the background before the
-  compaction point (one of the author's compactions carries
-  `precomputed: true`) and asks for the instructions at that moment. Near
-  the compaction point Claude is then asked once more for an up-to-date
-  block, unless a compaction has already taken the first one. A reply
-  without the block gets a repeated request, up to three times.
+  inside Claude Code sets a 400K auto-compact window, which compacts at
+  about 367K tokens (the point sits about 33K below the window; 100k is
+  the smallest window). crusts never runs `/compact`, never blocks a
+  compaction and does not change that setting. A window under 200K tokens
+  is asked within `max(20K, 10% of the auto-compact window)` tokens of the
+  compaction point (`compactAssist.marginTokens` in config.json, never more
+  than half the compaction point). A window of 200K tokens and up is asked
+  earlier, at about 80% of the window less a margin: Claude Code can start
+  writing the summary in the background before the compaction point (one
+  of the author's compactions carries `precomputed: true`) and asks for the
+  instructions at that moment. Such a window gets one more request near
+  the compaction point, for an up-to-date block, when the first block was
+  written, nothing has asked for the instructions since, and the window
+  has grown by half that margin. A reply without the block gets a repeated
+  request, three requests in all. When the compaction point moves up while
+  a window is open (a larger `/autocompact` window, or a 1M window crusts
+  could only see once a response passed 200K), Claude is asked again for
+  the new point and the block already written serves until then.
+
+  Each session's request state is kept in
+  `~/.claude-crusts/compact/<session>.json` for 30 days. Hook runs of one
+  session can overlap, so it is read and written under a lock file.
 
   On live runs with Claude Code 2.1.329, Fable 5.2 wrote the block every
   time it was asked, the automatic compaction received it and the work
@@ -59,13 +70,15 @@ instructions Claude writes for them, with nothing typed.
   summary are covered by tests, not by a live run.
 
   `hooks compact status` shows the install state and the auto-compact
-  window, and `hooks compact log` lists every request and every
-  compaction's instructions (`~/.claude-crusts/compact-assist.log`).
+  window. `hooks compact log` lists the newest requests and compactions
+  (`--limit`, 20 by default), and with `--verbose` the instructions each
+  compaction received (`~/.claude-crusts/compact-assist.log`).
   The hook that runs after tool batches (PostToolBatch) is installed only
   when the Claude Code on PATH is 2.1.101 or later: before that version an
   event name it did not know made Claude Code ignore the whole settings file
   (its changelog). `enable` needs `claude-crusts` 0.8.3 or later on PATH,
-  backs up settings.json, and leaves a file that does not parse untouched.
+  backs up settings.json, leaves a file that does not parse untouched, and
+  installs nothing when crusts' own config cannot be written.
 - `analyze` says what it left out after a rewind, "Rewound: 201 record(s)
   left out (36 response(s))", and `analyze --json` carries the two counts
   as `breakdown.rewound`.
@@ -83,36 +96,52 @@ instructions Claude writes for them, with nothing typed.
   attachments, and the records around a compaction. The rule is crusts'
   own, derived from the author's transcripts, and was checked against the
   requests Claude Code itself records (2.1.300 and later: which messages
-  each request kept). On 6,681 requests in 8 sessions it leaves out nothing
-  that was sent, and still counts 274 items that were gone, against 4,862
+  each request kept). On 6,883 requests in 8 sessions it leaves out nothing
+  that was sent, and still counts 292 items that were gone, against 4,888
   before. At a real rewind where `/context` showed 312,300 tokens, 0.8.2
   reported 392,949 and 0.8.3 reports 312,638. Sessions without a rewind
   read as before, and parsing takes the same time. `CRUSTS_INCLUDE_REWOUND=1`
-  turns the rule off.
-- `statusline install` and `statusline uninstall` no longer destroy a
-  settings.json that does not parse: `install` rewrote such a file as the
-  statusLine entry alone. Both now leave it untouched, back settings.json
-  up to `~/.claude-crusts/backups/` before every write, and keep every
-  other key.
+  turns the rule off (any value but 0, false, no or off; an empty value
+  counts as not set).
+- `statusline install` no longer destroys a settings.json that does not
+  parse: it rewrote such a file as the statusLine entry alone. `install`
+  and `uninstall` now leave such a file untouched, back settings.json up to
+  `~/.claude-crusts/backups/` before every write, and keep every other
+  key. `install` also leaves alone a statusLine entry in a shape it does
+  not know, and `statusline status` says the state is unknown when
+  settings.json cannot be read, where it used to say the entry was removed.
+- `hooks auto-inject log --verbose` prints the advisory text. The
+  top-level `--verbose` option took the flag, so the text never showed.
 
 ### Changed
 
 - `doctor` runs 11 checks: the new Compact assist check warns when its
-  hooks are only partly installed, switched off, unable to run, or when
-  auto-compaction is off in Claude Code.
-- While compact assist is on, the auto-inject advisory is not sent: the
-  compaction is automatic and guided, so there is no command left for the
-  person to run. Session summaries are still kept.
-- Transcripts last written by a Claude Code older than 2.1.214, and
-  transcripts that end on a replayed copy of an earlier branch, are read
-  as in 0.8.2: the rewind rule was checked on 2.1.214 to 2.1.328.
+  hooks are only partly installed, switched off, switched on without its
+  hooks, unable to run, when auto-compaction is off in Claude Code, or
+  when settings.json is missing or cannot be read.
+- While compact assist is preparing a session's compactions (switched on,
+  its hooks in settings.json, auto-compaction on in Claude Code), the
+  auto-inject advisory is not sent: the compaction is automatic and
+  guided, so there is no command left for the person to run. With
+  auto-compaction off or the hooks removed, the advisory speaks as before.
+  Session summaries are kept either way.
+- Records written by a Claude Code older than 2.1.214 are never judged by
+  the rewind rule, and a transcript that ends on a replayed copy of an
+  earlier branch is read as in 0.8.2: the rule was checked on 2.1.214 to
+  2.1.328.
 
 ### Known limits
 
 - An interrupted prompt that Claude Code removed without re-linking the
   records after it is still counted (seen once).
 - Branches left before the newest compaction stay in the timeline and in
-  lifetime figures; the live window is what the rule corrects.
+  lifetime figures; the live window is what the rule corrects. So once the
+  next compaction is written, the records left out of the window before it
+  are counted again in lifetime figures and message counts.
+- A conversation restarted from a first prompt that has no parent is not
+  detected. Only `claude -p` transcripts were seen to start that way, and
+  they cannot rewind; in interactive ones the first prompt hangs off a few
+  leading records, and a restart from it is seen like any other rewind.
 - Between a rewind and the next record the file shows nothing new, so the
   first hook after a rewind still sees the old window.
 - `models` and the cache re-write rule no longer see the requests of an
@@ -122,7 +151,11 @@ instructions Claude writes for them, with nothing typed.
 - Compact assist depends on the model writing the block; compactions
   inside subagents do not get the instructions; a window set for one
   launch with `claude --autocompact` is invisible to crusts, so its
-  request points follow the settings files and environment instead.
+  request points follow the settings files and environment instead. On a
+  model whose 1M window crusts cannot see from the settings (a `[1m]`
+  model chosen at launch), the requests are placed for a 200K window until
+  a response passes 200K, and placed again for the larger window after
+  that.
 
 ## [0.8.2] - 2026-10-24
 
