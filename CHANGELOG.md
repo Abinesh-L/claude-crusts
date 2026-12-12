@@ -10,6 +10,8 @@ summarised in the README and the GitHub release pages.
 
 ## [Unreleased]
 
+## [0.8.4] - 2026-12-12
+
 ### Fixed
 
 - Compact assist asked too late on current 1M models, so every automatic
@@ -611,7 +613,8 @@ files and fixes the accounting errors they caused.
 - The 1K-15K acceptance cap on the derived internal system prompt,
   replaced by a relative bound.
 
-[Unreleased]: https://github.com/Abinesh-L/claude-crusts/compare/v0.8.3...HEAD
+[Unreleased]: https://github.com/Abinesh-L/claude-crusts/compare/v0.8.4...HEAD
+[0.8.4]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.4
 [0.8.3]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.3
 [0.8.2]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.2
 [0.8.1]: https://github.com/Abinesh-L/claude-crusts/releases/tag/v0.8.1

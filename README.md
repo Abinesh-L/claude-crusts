@@ -591,7 +591,7 @@ claude-crusts doctor
 ```
   CRUSTS Doctor
   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  ✓ pass  claude-crusts version         0.8.3
+  ✓ pass  claude-crusts version         0.8.4
   ✓ pass  Claude Code install           Found ~/.claude
   ✓ pass  Claude Code settings          settings.json parses cleanly.
   ✓ pass  Session discovery             Found 12 session(s)
