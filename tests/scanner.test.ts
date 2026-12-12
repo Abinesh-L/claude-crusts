@@ -29,6 +29,7 @@ import {
   readSkillsConfig,
   readSettingsModels,
   readCompactionSettings,
+  readTunedAutoCompactWindows,
   collectObservedMcpServers,
   parseAutoCompactWindowVariable,
 } from '../src/scanner.ts';
@@ -1074,5 +1075,52 @@ describe('readCompactionSettings follows Claude Code 2.1.302 (0.8.1 review)', ()
       assistantRecord('a1', 70_000, 100),
     ]));
     expect(detectCompactionEvents(messages)[0]!.idle).toBe(true);
+  });
+});
+
+describe("0.8.4 Claude Code's own auto windows from ~/.claude.json", () => {
+  /** Write ~/.claude.json in the sandbox home. */
+  function claudeJson(home: string, content: unknown): string {
+    const path = join(home, '.claude.json');
+    writeFileSync(path, typeof content === 'string' ? content : JSON.stringify(content), 'utf-8');
+    return path;
+  }
+  const flag = (windows: unknown) => ({ tengu_glimmering_blanket: { windows, hostPercent: 92 } });
+
+  test('reads the windows table from the cached flags', () => {
+    withTempHome((home) => {
+      const path = claudeJson(home, {
+        cachedFeatureFlags: flag({ 'claude-fable-5-2': 400_000, 'claude-opus-5-5': 400_000 }),
+        cachedGrowthBookFeatures: flag({ 'claude-fable-5-2': 300_000 }),
+      });
+      expect(readTunedAutoCompactWindows(path)).toEqual({ 'claude-fable-5-2': 400_000, 'claude-opus-5-5': 400_000 });
+    });
+  });
+
+  test('falls back to the other store, and leaves out values Claude Code would not take', () => {
+    withTempHome((home) => {
+      const path = claudeJson(home, {
+        cachedGrowthBookFeatures: flag({ a: 400_000, b: 50_000, c: 2_000_000, d: '400000', e: 400_000.5 }),
+      });
+      expect(readTunedAutoCompactWindows(path)).toEqual({ a: 400_000 });
+    });
+  });
+
+  test('a flag that lists no model is an answer; a missing flag, file or bad JSON is none', () => {
+    withTempHome((home) => {
+      expect(readTunedAutoCompactWindows(claudeJson(home, { cachedFeatureFlags: flag({}) }))).toEqual({});
+      expect(readTunedAutoCompactWindows(claudeJson(home, { cachedFeatureFlags: { other: true } }))).toBeUndefined();
+      expect(readTunedAutoCompactWindows(claudeJson(home, { cachedFeatureFlags: flag([400_000]) }))).toBeUndefined();
+      expect(readTunedAutoCompactWindows(claudeJson(home, '{ not json'))).toBeUndefined();
+      expect(readTunedAutoCompactWindows(join(home, 'missing.json'))).toBeUndefined();
+    });
+  });
+
+  test('readCompactionSettings carries the table, and leaves it out without one', () => {
+    withTempHome((home) => {
+      expect(readCompactionSettings(undefined, {}).tunedAutoCompactWindows).toBeUndefined();
+      claudeJson(home, { cachedFeatureFlags: flag({ 'claude-fable-5-2': 400_000 }) });
+      expect(readCompactionSettings(undefined, {}).tunedAutoCompactWindows).toEqual({ 'claude-fable-5-2': 400_000 });
+    });
   });
 });

@@ -91,6 +91,23 @@ const PCT_OUTPUT_HEADROOM_TOKENS = 20_000;
 export const AUTO_COMPACT_WINDOW_SUFFIXES_SINCE = '2.1.304';
 
 /**
+ * First Claude Code version whose `auto` auto-compact window (the one in
+ * force when nothing is set) is smaller than the context window on current
+ * 1M models. Its changelog: "Changed auto-compact's per-model auto setting
+ * to near 400K on most current 1M models". Before it, `auto` meant the
+ * whole window.
+ */
+export const TUNED_AUTO_WINDOW_SINCE = '2.1.334';
+
+/**
+ * The `auto` window of a current 1M model when Claude Code's cached table
+ * gives none: "On current models with a native 1M context window, `auto` is
+ * 400K" (Claude Code model-config docs, read 2026-12-10). Compaction then
+ * runs at about 367K.
+ */
+export const TUNED_AUTO_WINDOW_TOKENS = 400_000;
+
+/**
  * Whether a dotted version is at or above another (numeric parts compared
  * in order; a missing part counts as 0).
  *
@@ -114,14 +131,54 @@ function versionAtLeast(version: string, floor: string): boolean {
 }
 
 /**
+ * The auto-compact window Claude Code uses for `auto`, which is also what it
+ * uses when nothing is set.
+ *
+ * From Claude Code 2.1.334 (TUNED_AUTO_WINDOW_SINCE) `auto` is a window
+ * Anthropic tunes per model: the table Claude Code caches from its servers
+ * when crusts can read it (`CompactionSettings.tunedAutoCompactWindows`; a
+ * model the table leaves out keeps the whole window, and so does every model
+ * when the table is empty), else TUNED_AUTO_WINDOW_TOKENS for models with a
+ * native 1M window, as Claude Code's docs state (its changelog says the same
+ * holds when no flags are fetched: "on now with third-party providers or
+ * telemetry off"). Before 2.1.334, and for other models, it is the context
+ * window itself. An unknown Claude Code version counts as a current one.
+ *
+ * @param limit - Resolved context window in tokens
+ * @param modelId - Session model
+ * @param settings - Compaction settings, for the cached table
+ * @param claudeCodeVersion - The Claude Code version running the session
+ * @returns The window in tokens, never above `limit`
+ */
+export function tunedAutoCompactWindow(
+  limit: number,
+  modelId: string | undefined,
+  settings?: CompactionSettings,
+  claudeCodeVersion?: string,
+): number {
+  if (claudeCodeVersion !== undefined && !versionAtLeast(claudeCodeVersion, TUNED_AUTO_WINDOW_SINCE)) return limit;
+  const table = settings?.tunedAutoCompactWindows;
+  if (table) {
+    if (!modelId) return limit;
+    const name = canonicalModelName(modelId);
+    const listed = Object.entries(table).find(([key]) => canonicalModelName(key) === name)?.[1];
+    return listed !== undefined ? Math.min(listed, limit) : limit;
+  }
+  return getNativeContextLimit(modelId) === 1_000_000 ? Math.min(TUNED_AUTO_WINDOW_TOKENS, limit) : limit;
+}
+
+/**
  * How and when Claude Code will compact a session.
  *
  * Token trigger: the auto-compact window (CLAUDE_CODE_AUTO_COMPACT_WINDOW,
  * then the model's `/autocompact` window under `modelSettings`, then the
- * top-level `autoCompactWindow`, else the context window itself), capped at
- * the context window, less the headroom buffer. With no setting that is
- * about 967K on a 1M window and 167K on 200K; a configured window is
- * assumed to keep the same buffer. Null when auto-compaction is off.
+ * top-level `autoCompactWindow`, else Claude Code's `auto` window, see
+ * `tunedAutoCompactWindow`), capped at the context window, less the
+ * headroom buffer. A per-model `auto` entry means the tuned window too,
+ * even over a top-level window. With nothing set that is about 367K on a
+ * current 1M model under Claude Code 2.1.334 or later, about 967K on a 1M
+ * window before it, and 167K on 200K; a configured window is assumed to
+ * keep the same buffer. Null when auto-compaction is off.
  *
  * Idle compaction (Claude Code 2.1.286+): a conversation at or above the
  * idle threshold (200K by default) left idle about 54 minutes is compacted
@@ -180,14 +237,19 @@ export function resolveCompactionModel(
         .find(([key]) => canonicalModelName(key) === canonicalModelName(modelId))?.[1]
       : undefined;
     if (perModel === 'auto') {
-      // The model's tuned default, even over a top-level window.
-      windowSource = 'model-setting';
+      // Claude Code's tuned window for the model, even over a top-level window.
+      window = tunedAutoCompactWindow(limit, modelId, settings, claudeCodeVersion);
+      windowSource = window < limit ? 'tuned' : 'model-setting';
     } else if (perModel) {
       window = perModel;
       windowSource = 'model-setting';
     } else if (settings?.autoCompactWindow) {
       window = settings.autoCompactWindow;
       windowSource = 'setting';
+    } else {
+      // Nothing set: Claude Code's `auto`.
+      window = tunedAutoCompactWindow(limit, modelId, settings, claudeCodeVersion);
+      if (window < limit) windowSource = 'tuned';
     }
   }
   window = Math.min(window, limit);

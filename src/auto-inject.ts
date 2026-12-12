@@ -340,9 +340,11 @@ function describeCompactionTiming(breakdown: CrustsBreakdown): string {
     sentences.push(`Auto-compaction is off here, so the session stops with a context-limit error at ${formatTokens(limit)} tokens.`);
   } else {
     const pct = ((compaction.trigger / limit) * 100).toFixed(1);
-    const windowNote = compaction.autoCompactWindow < limit
-      ? `its auto-compact window is set to ${formatTokens(compaction.autoCompactWindow)}`
-      : `${formatTokens(limit - compaction.trigger)} short of the full window`;
+    const windowNote = compaction.windowSource === 'tuned'
+      ? `Claude Code's own auto-compact window for this model is ${formatTokens(compaction.autoCompactWindow)}`
+      : compaction.autoCompactWindow < limit
+        ? `its auto-compact window is set to ${formatTokens(compaction.autoCompactWindow)}`
+        : `${formatTokens(limit - compaction.trigger)} short of the full window`;
     sentences.push(`Claude Code auto-compacts this session at about ${formatTokens(compaction.trigger)} tokens (${pct}% of the ${formatTokens(limit)} window; ${windowNote}).`);
   }
   if (compaction.idle.applies) {

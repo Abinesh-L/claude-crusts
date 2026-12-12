@@ -387,6 +387,14 @@ export interface CompactionSettings {
   /** Per-model windows saved by `/autocompact` under `modelSettings`, keyed by
    * model ID; 'auto' means the model's tuned default */
   modelAutoCompactWindows?: Record<string, number | 'auto'>;
+  /**
+   * The window Claude Code uses for `auto` (and for no setting at all), per
+   * model ID, as cached in `~/.claude.json` from Anthropic's servers
+   * (`cachedFeatureFlags.tengu_glimmering_blanket.windows`; 400,000 for the
+   * current 1M models since Claude Code 2.1.334). An internal name: absent
+   * when the file, the key or a usable value is missing.
+   */
+  tunedAutoCompactWindows?: Record<string, number>;
   /** CLAUDE_CODE_AUTO_COMPACT_WINDOW (floored at 100K, capped at 1M) as
    * Claude Code 2.1.304+ reads it (`k`/`M` suffixes accepted), which takes
    * precedence over every setting */
@@ -416,8 +424,14 @@ export interface CompactionModel {
   trigger: number | null;
   /** Auto-compact window in effect, capped at the context window */
   autoCompactWindow: number;
-  /** Where the auto-compact window came from */
-  windowSource: 'default' | 'setting' | 'model-setting' | 'env' | 'disabled';
+  /**
+   * Where the auto-compact window came from. `tuned`: Claude Code's own
+   * window for the model (its `auto` setting, which also applies when
+   * nothing is set), smaller than the context window. `default` and
+   * `model-setting` with the full context window are the same `auto` on a
+   * model or a Claude Code version without a tuned window.
+   */
+  windowSource: 'default' | 'tuned' | 'setting' | 'model-setting' | 'env' | 'disabled';
   /** Headroom buffer subtracted from the window to get the trigger */
   bufferTokens: number;
   /** Idle compaction (Claude Code 2.1.286+, rolled out in stages) */

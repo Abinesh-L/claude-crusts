@@ -23,8 +23,12 @@ import {
   decidePrepare, describeAutoCompactWindow, describeLogEntry, detectCompactAssistHooks, disableCompactAssist,
   enableCompactAssist, extractInstructionBlock, findBlockSince, findInstructionBlock, loadPrepareState, prepareResponse,
   readCompactAssistLog, readTranscriptTail, renderCompactAssistLog, resolvePrepareGate, savePrepareState,
+  FALLBACK_ALARM_DAYS, FALLBACK_ALARM_RUN, appendCompactAssistLog, describeFallbackRun, findFallbackRun,
+  loadObservedCompaction, observedCompactionNotice, readNewestBoundary, saveObservedCompaction, withObservedCompaction,
 } from '../src/compact-assist.ts';
-import type { CompactHookPayload, PrepareState, TranscriptTail } from '../src/compact-assist.ts';
+import type {
+  CompactAssistLogEntry, CompactHookPayload, ObservedCompaction, PrepareGate, PrepareState, TranscriptTail,
+} from '../src/compact-assist.ts';
 import { compactAssistPrepares } from '../src/auto-inject.ts';
 import { checkCompactAssist } from '../src/doctor.ts';
 import { loadCompactAssistConfig, loadConfig } from '../src/config.ts';
@@ -235,38 +239,38 @@ describe('resolvePrepareGate', () => {
   test('a 200K model: trigger 167K, asked from 124K and again from 147K', () => {
     // Early point: (200K - 20K) * 0.8 = 144K, less max(20K, 5% of 200K).
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, config, DEFAULT_SETTINGS, []))
-      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 147_000, refreshGrowth: 10_000 });
+      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 147_000, refreshGrowth: 10_000, window: 200_000, bufferTokens: 33_000 });
   });
 
   test('a native 1M model: trigger 967K, asked from 734K and again from 867K', () => {
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, DEFAULT_SETTINGS, []))
-      .toEqual({ limit: 1_000_000, trigger: 967_000, earlyGate: 734_000, lateGate: 867_000, refreshGrowth: 50_000 });
+      .toEqual({ limit: 1_000_000, trigger: 967_000, earlyGate: 734_000, lateGate: 867_000, refreshGrowth: 50_000, window: 1_000_000, bufferTokens: 33_000 });
   });
 
   test('a 400K auto-compact window moves every point', () => {
     const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 400_000 };
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, settings, []))
-      .toEqual({ limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000 });
+      .toEqual({ limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, window: 400_000, bufferTokens: 33_000 });
   });
 
   test('a window under 200K has the late point only', () => {
     const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 100_000 };
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 50_000, undefined, config, settings, []))
-      .toEqual({ limit: 1_000_000, trigger: 67_000, earlyGate: null, lateGate: 47_000, refreshGrowth: 10_000 });
+      .toEqual({ limit: 1_000_000, trigger: 67_000, earlyGate: null, lateGate: 47_000, refreshGrowth: 10_000, window: 100_000, bufferTokens: 33_000 });
   });
 
   test('marginTokens moves the late point; an early point that would not come first is dropped', () => {
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, { enabled: true, marginTokens: 30_000 }, DEFAULT_SETTINGS, []))
-      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 137_000, refreshGrowth: 15_000 });
+      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: 124_000, lateGate: 137_000, refreshGrowth: 15_000, window: 200_000, bufferTokens: 33_000 });
     expect(resolvePrepareGate(tail('claude-opus-4-6'), 100_000, undefined, { enabled: true, marginTokens: 50_000 }, DEFAULT_SETTINGS, []))
-      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: null, lateGate: 117_000, refreshGrowth: 25_000 });
+      .toEqual({ limit: 200_000, trigger: 167_000, earlyGate: null, lateGate: 117_000, refreshGrowth: 25_000, window: 200_000, bufferTokens: 33_000 });
   });
 
   test('a percent override that fires early pulls the early point under it', () => {
     // Trigger: floor((1M - 20K) * 30 / 100) = 294K. The early point is never past the trigger.
     const settings = { ...DEFAULT_SETTINGS, autoCompactPct: 30 };
     const gate = resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, settings, []);
-    expect(gate).toEqual({ limit: 1_000_000, trigger: 294_000, earlyGate: null, lateGate: 194_000, refreshGrowth: 50_000 });
+    expect(gate).toEqual({ limit: 1_000_000, trigger: 294_000, earlyGate: null, lateGate: 194_000, refreshGrowth: 50_000, window: 1_000_000, bufferTokens: 33_000 });
   });
 
   test('null when auto-compaction is off', () => {
@@ -277,10 +281,61 @@ describe('resolvePrepareGate', () => {
   test('a margin larger than half the compaction point is cut to half of it', () => {
     // Uncut, a 200K margin would put the request at the start of every window.
     const gate = resolvePrepareGate(tail('claude-opus-4-6'), 10_000, undefined, { enabled: true, marginTokens: 200_000 }, DEFAULT_SETTINGS, []);
-    expect(gate).toEqual({ limit: 200_000, trigger: 167_000, earlyGate: null, lateGate: 83_500, refreshGrowth: 41_750 });
+    expect(gate).toEqual({ limit: 200_000, trigger: 167_000, earlyGate: null, lateGate: 83_500, refreshGrowth: 41_750, window: 200_000, bufferTokens: 33_000 });
     // A percent override that leaves a tiny trigger: the margin shrinks with it.
     const tiny = resolvePrepareGate(tail('claude-opus-4-6'), 5_000, undefined, config, { ...DEFAULT_SETTINGS, autoCompactPct: 5 }, []);
     expect(tiny).toMatchObject({ trigger: 9_000, lateGate: 4_500, earlyGate: null });
+  });
+});
+
+describe('0.8.4 request points before the point Claude Code compacts at', () => {
+  const usage = { input_tokens: 1_000, output_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 99_000 };
+  const config = { enabled: true };
+
+  test('a native 1M model on Claude Code 2.1.334 or later: its 400K auto window, compacting at 367K', () => {
+    const gate = resolvePrepareGate({ modelId: 'claude-fable-5-2', version: '2.1.345', usage }, 100_000, undefined, config, DEFAULT_SETTINGS, []);
+    expect(gate).toEqual({
+      limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, window: 400_000, bufferTokens: 33_000,
+    });
+    // A per-model auto entry over a top-level 500K, as on the author's machine, gives the same points.
+    const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 500_000, modelAutoCompactWindows: { 'claude-fable-5-2': 'auto' as const } };
+    expect(resolvePrepareGate({ modelId: 'claude-fable-5-2', version: '2.1.346', usage }, 100_000, undefined, config, settings, []))
+      .toMatchObject({ trigger: 367_000, earlyGate: 284_000, lateGate: 327_000 });
+  });
+
+  /** The 0.8.3 reading of a 1M window: compaction expected at 967K. */
+  const wholeWindow: PrepareGate = {
+    limit: 1_000_000, trigger: 967_000, earlyGate: 734_000, lateGate: 867_000, refreshGrowth: 50_000, window: 1_000_000, bufferTokens: 33_000,
+  };
+  const seen = (preTokens: number, extra: Partial<ObservedCompaction> = {}): ObservedCompaction => ({
+    at: '2026-12-10T22:00:00.000Z', preTokens, modelId: 'claude-fable-5-2', computedTrigger: 967_000, ...extra,
+  });
+
+  test('a compaction far below the computed point moves both request points before it', () => {
+    const gate = withObservedCompaction(wholeWindow, seen(369_553), 'claude-fable-5-2', config);
+    // Window = 369,553 + 33K; late = trigger - 10% of it; early = (window - 20K) * 0.8 - 5% of it.
+    expect(gate).toEqual({
+      limit: 1_000_000, trigger: 369_553, earlyGate: 285_915, lateGate: 329_298, refreshGrowth: 20_128,
+      window: 402_553, bufferTokens: 33_000, observedAt: '2026-12-10T22:00:00.000Z',
+    });
+  });
+
+  test('a compaction near the computed point, for another model, or under other settings changes nothing', () => {
+    const tuned: PrepareGate = { ...wholeWindow, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, window: 400_000 };
+    // Ordinary compactions land a little above the trigger (366K to 384K were seen).
+    expect(withObservedCompaction(tuned, seen(384_425, { computedTrigger: 367_000 }), 'claude-fable-5-2', config)).toBe(tuned);
+    expect(withObservedCompaction(tuned, seen(340_000, { computedTrigger: 367_000 }), 'claude-fable-5-2', config)).toBe(tuned);
+    // Another model, or settings that now give another point (a new /autocompact window): void.
+    expect(withObservedCompaction(wholeWindow, seen(369_553), 'claude-opus-5-5', config)).toBe(wholeWindow);
+    expect(withObservedCompaction(wholeWindow, seen(369_553, { computedTrigger: 467_000 }), 'claude-fable-5-2', config)).toBe(wholeWindow);
+    expect(withObservedCompaction(wholeWindow, null, 'claude-fable-5-2', config)).toBe(wholeWindow);
+    // Never moved up: a compaction later than expected leaves the points as they are.
+    expect(withObservedCompaction(tuned, seen(520_000, { computedTrigger: 367_000 }), 'claude-fable-5-2', config)).toBe(tuned);
+  });
+
+  test('the notice names both points', () => {
+    expect(observedCompactionNotice(369_553, 967_000))
+      .toContain('Claude Code compacted this session at about 370K tokens, before the 967K its settings give');
   });
 });
 
@@ -513,13 +568,82 @@ describe('buildComputedInstructions', () => {
 
 describe('describeAutoCompactWindow', () => {
   test('describes what the settings set', () => {
-    expect(describeAutoCompactWindow(DEFAULT_SETTINGS)).toContain('not set');
+    expect(describeAutoCompactWindow(DEFAULT_SETTINGS)).toBe(
+      'not set, so Claude Code uses its own auto window: 400K on current 1M models, the whole window on others; '
+        + 'not listed in ~/.claude.json, so 400K is assumed for current 1M models on Claude Code 2.1.334 and later',
+    );
     expect(describeAutoCompactWindow({ ...DEFAULT_SETTINGS, autoCompactWindow: 500_000 })).toBe('500K for every model');
     expect(describeAutoCompactWindow({
       ...DEFAULT_SETTINGS, autoCompactWindow: 500_000, modelAutoCompactWindows: { 'claude-fable-5-2': 400_000, 'claude-opus-5-5': 'auto' },
-    })).toBe('400K for claude-fable-5-2, 500K for other models');
+    })).toBe(
+      "400K for claude-fable-5-2, auto for claude-opus-5-5, which Claude Code sets to 400K, 500K for other models (a model's own entry outranks it); "
+        + 'not listed in ~/.claude.json, so 400K is assumed for current 1M models on Claude Code 2.1.334 and later',
+    );
     expect(describeAutoCompactWindow({ ...DEFAULT_SETTINGS, envAutoCompactWindow: 300_000 })).toBe('300K (CLAUDE_CODE_AUTO_COMPACT_WINDOW)');
     expect(describeAutoCompactWindow({ ...DEFAULT_SETTINGS, autoCompactEnabled: false })).toContain('auto-compaction is off');
+  });
+
+  test("the author's settings: auto for every model outranks the top-level 500K (0.8.3 said '500K for every model')", () => {
+    const settings: CompactionSettings = {
+      ...DEFAULT_SETTINGS,
+      autoCompactWindow: 500_000,
+      modelAutoCompactWindows: { 'claude-fable-5-2': 'auto', 'claude-opus-5-5': 'auto', 'claude-opus-4-6': 'auto' },
+      tunedAutoCompactWindows: { 'claude-fable-5-2': 400_000, 'claude-opus-5-5': 400_000 },
+    };
+    expect(describeAutoCompactWindow(settings)).toBe(
+      'auto for claude-fable-5-2, claude-opus-5-5 (Claude Code: 400K), claude-opus-4-6 (Claude Code: the whole window), '
+        + "500K for other models (a model's own entry outranks it); Claude Code's own windows read from ~/.claude.json",
+    );
+    expect(describeAutoCompactWindow({ ...settings, modelAutoCompactWindows: { 'claude-fable-5-2': 600_000 } }))
+      .toBe("600K for claude-fable-5-2, 500K for other models (a model's own entry outranks it)");
+    expect(describeAutoCompactWindow({ ...settings, autoCompactWindow: undefined, modelAutoCompactWindows: { 'claude-fable-5-2': 600_000 } }))
+      .toBe("600K for claude-fable-5-2, auto for other models; Claude Code's own windows read from ~/.claude.json");
+  });
+});
+
+describe('findFallbackRun', () => {
+  const now = Date.parse('2026-12-11T12:00:00Z');
+  const at = (minutes: number) => new Date(now - minutes * 60_000).toISOString();
+  const handover = (sessionId: string, minutes: number, extra: Partial<CompactAssistLogEntry> = {}): CompactAssistLogEntry => ({
+    ts: at(minutes), sessionId, event: 'instructions', trigger: 'auto', source: 'computed', chars: 900, ...extra,
+  });
+  const nudge = (sessionId: string, minutes: number): CompactAssistLogEntry => ({
+    ts: at(minutes), sessionId, event: 'nudge', trigger: 'PostToolBatch', tokens: 300_000,
+  });
+
+  test('counts the latest automatic compactions that came before any request, per session', () => {
+    // Newest first, as readCompactAssistLog gives them.
+    const entries = [
+      handover('ee8e0136aaaa', 10, { tokens: 369_000 }),
+      handover('ee8e0136aaaa', 40, { tokens: 384_000 }),
+      handover('ee8e0136aaaa', 50, { trigger: 'manual', source: 'user' }),
+      handover('ee8e0136aaaa', 70, { tokens: 366_000 }),
+      nudge('ee8e0136aaaa', 90),
+      handover('ee8e0136aaaa', 100),
+      handover('df52e01bbbbb', 5, { source: 'model' }),
+      handover('df52e01bbbbb', 20),
+      handover('df52e01bbbbb', 30),
+      handover('df52e01bbbbb', 35),
+      handover('c0ffee00cccc', 1),
+      handover('c0ffee00cccc', 2),
+    ];
+    const run = findFallbackRun(entries, now);
+    expect(run).toEqual({ sessionId: 'ee8e0136aaaa', count: 3, latest: at(10), minTokens: 366_000, maxTokens: 384_000 });
+    expect(describeFallbackRun(run!)).toBe(
+      `The last 3 automatic compactions of session ee8e0136 (the newest ${at(10)}) asked for instructions at 366K to 384K tokens `
+        + 'before Claude was ever asked, so they received computed ones: Claude Code compacts before the point claude-crusts reads from the settings.',
+    );
+  });
+
+  test('none below the run length, after a block was passed on, or when the run is old', () => {
+    expect(FALLBACK_ALARM_RUN).toBe(3);
+    const two = [handover('aaaaaaaa', 1), handover('aaaaaaaa', 2)];
+    expect(findFallbackRun(two, now)).toBeNull();
+    expect(findFallbackRun([handover('aaaaaaaa', 1, { source: 'model' }), ...two, handover('aaaaaaaa', 3)], now)).toBeNull();
+    const three = [...two, handover('aaaaaaaa', 3)];
+    expect(findFallbackRun(three, now)?.count).toBe(3);
+    expect(findFallbackRun(three, now + (FALLBACK_ALARM_DAYS + 1) * 24 * 60 * 60 * 1000)).toBeNull();
+    expect(findFallbackRun([], now)).toBeNull();
   });
 });
 
@@ -1393,6 +1517,108 @@ describe('compact assist in a sandbox', () => {
       expect(printed(() => compactAssistStatus(settingsPath))).toContain('INSTALLED but switched off');
     });
   });
+
+  describe('0.8.4 where Claude Code compacted', () => {
+    const now = Date.parse('2026-12-10T23:00:00Z');
+    const FABLE = { model: 'claude-fable-5-2' };
+    /** An automatic compaction of the main conversation at `preTokens`. */
+    const compaction = (preTokens: number, extra: Record<string, unknown> = {}) => ({
+      ...boundaryRecord(), timestamp: '2026-12-10T22:00:00.000Z', compactMetadata: { trigger: 'auto', preTokens, precomputed: true }, ...extra,
+    });
+    /** Claude Code's notice after an idle compaction. */
+    const idleNotice = () => ({
+      type: 'system', subtype: 'informational', uuid: `i${++uuidCounter}`, content: 'Compacted while idle, before the prompt cache expired',
+    });
+
+    test('readNewestBoundary reads the newest main-conversation compaction and marks idle ones', () => {
+      writeTranscript(transcript, [
+        compaction(300_000, { timestamp: '2026-12-10T20:00:00.000Z' }),
+        assistantRecord('work', 200_000, FABLE),
+        compaction(369_553),
+        summaryRecord(),
+        assistantRecord('fresh', 50_000, FABLE),
+        { ...compaction(10_000, { timestamp: '2026-12-10T22:30:00.000Z' }), isSidechain: true },
+      ]);
+      expect(readNewestBoundary(transcript)).toEqual({ at: '2026-12-10T22:00:00.000Z', preTokens: 369_553, trigger: 'auto', idle: false });
+      appendRecords(transcript, [compaction(250_000, { timestamp: '2026-12-10T22:40:00.000Z' }), idleNotice()]);
+      expect(readNewestBoundary(transcript)).toMatchObject({ preTokens: 250_000, idle: true });
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('work', 200_000, FABLE)]);
+      expect(readNewestBoundary(transcript)).toBeNull();
+      expect(readNewestBoundary(join(sandbox, 'missing.jsonl'))).toBeNull();
+    });
+
+    test('the observation is kept per session and survives the window reset', () => {
+      expect(loadObservedCompaction('fixture')).toBeNull();
+      const observed = { at: '2026-12-10T22:00:00.000Z', preTokens: 369_553, modelId: 'claude-fable-5-2', computedTrigger: 967_000 };
+      saveObservedCompaction('fixture', observed);
+      expect(loadObservedCompaction('fixture')).toEqual(observed);
+      savePrepareState('fixture', null);
+      expect(loadObservedCompaction('fixture')).toEqual(observed);
+      writeFileSync(join(configDir, 'compact', 'fixture.observed.json'), '{"at":1}', 'utf-8');
+      expect(loadObservedCompaction('fixture')).toBeNull();
+    });
+
+    test('a session that compacted at 370K while crusts expected 967K is asked before 370K next time, and told once', () => {
+      enableInConfig();
+      // Claude Code 2.1.328: crusts reads the whole 1M window and expects 967K.
+      writeTranscript(transcript, [
+        userRecord('go'), assistantRecord('working', 360_000, FABLE), compaction(369_553), summaryRecord(),
+        assistantRecord('working again', 290_000, FABLE),
+      ]);
+      const first = prepareResponse(payload('PostToolBatch'), now);
+      expect(first?.systemMessage).toContain('context at about 291K tokens; Claude Code compacted this session at about 370K. Asked Claude to write the compaction instructions.');
+      expect(first?.systemMessage).toContain(observedCompactionNotice(369_553, 967_000));
+      expect(first?.hookSpecificOutput?.additionalContext).toContain('Claude Code compacts it automatically at about 370K');
+      expect(loadObservedCompaction('fixture')).toMatchObject({ preTokens: 369_553, computedTrigger: 967_000, noticedAt: new Date(now).toISOString() });
+      expect(loadPrepareState('fixture')).toMatchObject({ nudges: 1, trigger: 369_553 });
+      // Claude replies without the block: the repeat no longer carries the notice.
+      appendRecords(transcript, [{ ...assistantRecord('still working', 292_000, FABLE), timestamp: new Date(now + 3_000).toISOString() }]);
+      const repeat = prepareResponse(payload('PostToolBatch'), now + 4_000);
+      expect(repeat?.hookSpecificOutput?.additionalContext).toContain('Repeated request');
+      expect(repeat?.systemMessage).not.toContain('before the 967K its settings give');
+    });
+
+    test('below the first request point the notice comes alone, once', () => {
+      enableInConfig();
+      writeTranscript(transcript, [compaction(369_553), summaryRecord(), assistantRecord('working again', 100_000, FABLE)]);
+      expect(prepareResponse(payload('UserPromptSubmit', { prompt: 'next' }), now)).toEqual({ systemMessage: observedCompactionNotice(369_553, 967_000) });
+      expect(prepareResponse(payload('UserPromptSubmit', { prompt: 'next' }), now + 1_000)).toBeNull();
+      expect(loadPrepareState('fixture')).toBeNull();
+      expect(readCompactAssistLog()).toEqual([]);
+    });
+
+    test('nothing is learned from an idle compaction, a /compact, or one near the computed point', () => {
+      enableInConfig();
+      writeTranscript(transcript, [compaction(369_553), idleNotice(), summaryRecord(), assistantRecord('w', 100_000, FABLE)]);
+      expect(prepareResponse(payload('PostToolBatch'), now)).toBeNull();
+      expect(loadObservedCompaction('fixture')).toBeNull();
+      writeTranscript(transcript, [
+        compaction(369_553, { compactMetadata: { trigger: 'manual', preTokens: 369_553 } }), summaryRecord(), assistantRecord('w', 100_000, FABLE),
+      ]);
+      expect(prepareResponse(payload('PostToolBatch'), now)).toBeNull();
+      expect(loadObservedCompaction('fixture')).toBeNull();
+      // Recorded, but a 200K model that compacted at 160K was where crusts expected it.
+      writeTranscript(transcript, [compaction(160_000), summaryRecord(), assistantRecord('w', 100_000)]);
+      expect(prepareResponse(payload('PostToolBatch'), now)).toBeNull();
+      expect(loadObservedCompaction('fixture')).toMatchObject({ preTokens: 160_000, computedTrigger: 167_000 });
+    });
+
+    test('status warns about compactions that came before any request', () => {
+      enableInConfig();
+      writeFileSync(settingsPath, JSON.stringify(INSTALLED_HOOKS), 'utf-8');
+      expect(printed(() => compactAssistStatus(settingsPath))).not.toContain('automatic compactions of session');
+      const recent = Date.now() - 60_000;
+      for (let i = 3; i >= 1; i--) {
+        appendCompactAssistLog({
+          ts: new Date(recent - i * 60_000).toISOString(), sessionId: 'ee8e0136aaaa', event: 'instructions', trigger: 'auto',
+          source: 'computed', chars: 900, tokens: 369_000,
+        });
+      }
+      const out = printed(() => compactAssistStatus(settingsPath));
+      expect(out).toContain('The last 3 automatic compactions of session ee8e0136');
+      expect(out).toContain('Auto-compact window: not set, so Claude Code uses its own auto window');
+    });
+  });
 });
 
 describe('describeLogEntry', () => {
@@ -1433,6 +1659,14 @@ describe('doctor: checkCompactAssist', () => {
     const installed = checkCompactAssist(full, context);
     expect(installed.status).toBe('pass');
     expect(installed.detail).toContain('Auto-compact window: 400K for every model.');
+  });
+
+  test('warns when the log shows compactions that came before any request', () => {
+    const check = checkCompactAssist(full, { ...context, fallbackWarning: 'The last 3 automatic compactions of session ee8e0136 came early.' });
+    expect(check.status).toBe('warn');
+    expect(check.detail).toContain('compactions are not receiving instructions Claude writes. The last 3 automatic compactions of session ee8e0136 came early.');
+    expect(check.detail).toContain('Auto-compact window: 400K for every model.');
+    expect(checkCompactAssist(full, { ...context, fallbackWarning: null }).status).toBe('pass');
   });
 
   test('says so when the mid-turn hook is missing', () => {

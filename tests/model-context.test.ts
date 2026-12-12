@@ -12,6 +12,8 @@ import {
   getNativeContextLimit,
   parseClaudeModelId,
   resolveCompactionModel,
+  tunedAutoCompactWindow,
+  TUNED_AUTO_WINDOW_SINCE,
   latestCacheTtl,
   modelFamily,
   detectContextCommandWindow,
@@ -448,10 +450,11 @@ describe('M13 resolveContextLimitWithSignal priority order', () => {
 
 describe('0.8.1 resolveCompactionModel', () => {
   test("defaults: the trigger is the window minus 33K and idle compaction applies from 200K", () => {
+    // Nothing set on a current 1M model: Claude Code's own 400K window (2.1.334 and later).
     const m = resolveCompactionModel(1_000_000, 'claude-opus-5-5', 350_000);
-    expect(m.trigger).toBe(967_000);
-    expect(m.autoCompactWindow).toBe(1_000_000);
-    expect(m.windowSource).toBe('default');
+    expect(m.trigger).toBe(367_000);
+    expect(m.autoCompactWindow).toBe(400_000);
+    expect(m.windowSource).toBe('tuned');
     expect(m.bufferTokens).toBe(33_000);
     expect(m.idle).toEqual({ enabled: true, minTokens: 200_000, afterMinutes: 54, cacheTtl: 'unknown', applies: true });
     expect(resolveCompactionModel(200_000, 'claude-opus-4-6', 50_000).trigger).toBe(167_000);
@@ -464,7 +467,7 @@ describe('0.8.1 resolveCompactionModel', () => {
     });
     expect(off.idle.enabled).toBe(false);
     expect(off.idle.applies).toBe(false);
-    expect(off.trigger).toBe(967_000);
+    expect(off.trigger).toBe(367_000);
   });
 
   test('auto-compact windows: env beats the per-model window, which beats the top level; all capped at the window', () => {
@@ -493,7 +496,7 @@ describe('0.8.1 resolveCompactionModel', () => {
     const m = resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, {
       autoCompactEnabled: true, idleCompaction: true, idleCompactMinTokens: 200_000, disable1m: false, bufferTokens: 50_000,
     });
-    expect(m.trigger).toBe(950_000);
+    expect(m.trigger).toBe(350_000);
     expect(m.bufferTokens).toBe(50_000);
   });
 });
@@ -562,18 +565,22 @@ describe('0.8.1 review: compaction model matches Claude Code 2.1.302', () => {
   const base = { autoCompactEnabled: true, idleCompaction: true, idleCompactMinTokens: 200_000, disable1m: false };
 
   test('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE fires at that percent of the window less 20K when earlier', () => {
-    // Claude Code: min(floor((1M - 20K) * 50 / 100), 1M - 33K) = 490,000.
-    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, { ...base, autoCompactPct: 50 }).trigger).toBe(490_000);
+    // Claude Code: min(floor((1M - 20K) * 50 / 100), 1M - 33K) = 490,000 (a whole 1M window, before 2.1.334).
+    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, { ...base, autoCompactPct: 50 }, 'unknown', '2.1.330').trigger).toBe(490_000);
     // A percent past the buffer trigger changes nothing.
-    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, { ...base, autoCompactPct: 99.9 }).trigger).toBe(967_000);
+    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, { ...base, autoCompactPct: 99.9 }, 'unknown', '2.1.330').trigger).toBe(967_000);
+    // On the 400K auto window: min(floor((400K - 20K) * 50 / 100), 400K - 33K) = 190,000.
+    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, { ...base, autoCompactPct: 50 }).trigger).toBe(190_000);
   });
 
   test("a per-model 'auto' window is the model default, even over a top-level window", () => {
-    const m = resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, {
-      ...base, autoCompactWindow: 400_000, modelAutoCompactWindows: { 'claude-opus-5-5': 'auto' },
-    });
-    expect(m.autoCompactWindow).toBe(1_000_000);
-    expect(m.trigger).toBe(967_000);
+    const settings = { ...base, autoCompactWindow: 500_000, modelAutoCompactWindows: { 'claude-opus-5-5': 'auto' as const } };
+    // Claude Code 2.1.334 and later: its own 400K window, not the top-level 500K.
+    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, settings, 'unknown', '2.1.345'))
+      .toMatchObject({ autoCompactWindow: 400_000, windowSource: 'tuned', trigger: 367_000 });
+    // Before it, auto was the whole window.
+    expect(resolveCompactionModel(1_000_000, 'claude-opus-5-5', 0, settings, 'unknown', '2.1.333'))
+      .toMatchObject({ autoCompactWindow: 1_000_000, windowSource: 'model-setting', trigger: 967_000 });
   });
 
   test('a per-model window matches the model\'s dated and provider-specific IDs', () => {
@@ -631,5 +638,67 @@ describe('0.8.2 tokenizerFactor: Claude 4.7 and later count about 30% more token
       '<synthetic>', 'unknown', 'gpt-5', undefined]) {
       expect(tokenizerFactor(id)).toBe(1);
     }
+  });
+});
+
+describe('0.8.4 the auto window is Claude Code\'s own, near 400K on current 1M models', () => {
+  const base = { autoCompactEnabled: true, idleCompaction: true, idleCompactMinTokens: 200_000, disable1m: false };
+
+  test('from Claude Code 2.1.334 on, or when the version is unknown, a native 1M model gets 400K', () => {
+    expect(TUNED_AUTO_WINDOW_SINCE).toBe('2.1.334');
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', base, '2.1.334')).toBe(400_000);
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', base, '2.1.346')).toBe(400_000);
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', base)).toBe(400_000);
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', base, '2.1.333')).toBe(1_000_000);
+  });
+
+  test('a model without a native 1M window keeps its whole window', () => {
+    expect(tunedAutoCompactWindow(200_000, 'claude-opus-4-6', base)).toBe(200_000);
+    // A 1M window reached through the beta is not a native one.
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-opus-4-6', base)).toBe(1_000_000);
+    expect(tunedAutoCompactWindow(1_000_000, undefined, base)).toBe(1_000_000);
+    // A native 1M model held to 200K (CLAUDE_CODE_DISABLE_1M_CONTEXT): never above the window.
+    expect(tunedAutoCompactWindow(200_000, 'claude-fable-5-2', base)).toBe(200_000);
+  });
+
+  test("Claude Code's cached table wins over the built-in 400K, and a model it leaves out keeps the whole window", () => {
+    const table = { ...base, tunedAutoCompactWindows: { 'claude-fable-5-2': 450_000, 'claude-opus-5-5': 400_000 } };
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', table)).toBe(450_000);
+    // Dated and provider IDs of the same model match its entry.
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-opus-5-5-20261101', table)).toBe(400_000);
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-sonnet-5-5', table)).toBe(1_000_000);
+    // A table that lists nothing means no model has a tuned window.
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', { ...base, tunedAutoCompactWindows: {} })).toBe(1_000_000);
+    // The version gate still applies.
+    expect(tunedAutoCompactWindow(1_000_000, 'claude-fable-5-2', table, '2.1.330')).toBe(1_000_000);
+  });
+
+  test('a window that is set still wins: the environment, the per-model number, then the top level', () => {
+    expect(resolveCompactionModel(1_000_000, 'claude-fable-5-2', 0, { ...base, autoCompactWindow: 500_000 }))
+      .toMatchObject({ autoCompactWindow: 500_000, windowSource: 'setting', trigger: 467_000 });
+    expect(resolveCompactionModel(1_000_000, 'claude-fable-5-2', 0, { ...base, modelAutoCompactWindows: { 'claude-fable-5-2': 600_000 } }))
+      .toMatchObject({ autoCompactWindow: 600_000, windowSource: 'model-setting', trigger: 567_000 });
+    expect(resolveCompactionModel(1_000_000, 'claude-fable-5-2', 0, { ...base, envAutoCompactWindow: 300_000 }))
+      .toMatchObject({ autoCompactWindow: 300_000, windowSource: 'env', trigger: 267_000 });
+  });
+
+  test("the author's settings: 500K at the top level and auto for every model in use compact at about 367K", () => {
+    const settings = {
+      ...base,
+      autoCompactWindow: 500_000,
+      modelAutoCompactWindows: { 'claude-fable-5-2': 'auto' as const, 'claude-opus-5-5': 'auto' as const },
+      tunedAutoCompactWindows: { 'claude-fable-5-2': 400_000, 'claude-opus-5-5': 400_000 },
+    };
+    for (const model of ['claude-fable-5-2', 'claude-opus-5-5']) {
+      expect(resolveCompactionModel(1_000_000, model, 0, settings, '1h', '2.1.345'))
+        .toMatchObject({ autoCompactWindow: 400_000, windowSource: 'tuned', trigger: 367_000 });
+    }
+  });
+
+  test('a 200K model with nothing set is unchanged, and so is a session before 2.1.334', () => {
+    expect(resolveCompactionModel(200_000, 'claude-opus-4-6', 0, base))
+      .toMatchObject({ autoCompactWindow: 200_000, windowSource: 'default', trigger: 167_000 });
+    expect(resolveCompactionModel(1_000_000, 'claude-fable-5-2', 0, base, '1h', '2.1.320'))
+      .toMatchObject({ autoCompactWindow: 1_000_000, windowSource: 'default', trigger: 967_000 });
   });
 });

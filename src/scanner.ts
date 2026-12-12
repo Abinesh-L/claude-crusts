@@ -277,7 +277,7 @@ const LEADING_TYPE = /^\{"type":"([^"]+)"/;
  * expired") and the variant it shows when a summary written while the
  * person was away is used ("Compacted after an hour idle, ...").
  */
-const IDLE_COMPACTION_NOTICES: readonly string[] = ['Compacted while idle', 'Compacted after an hour idle'];
+export const IDLE_COMPACTION_NOTICES: readonly string[] = ['Compacted while idle', 'Compacted after an hour idle'];
 
 /** Model marker Claude Code writes on placeholder assistant records */
 const SYNTHETIC_MODEL = '<synthetic>';
@@ -851,6 +851,8 @@ export function readSettingsModels(projectPath?: string): string[] {
  *   - `autoCompactEnabled`, DISABLE_AUTO_COMPACT and DISABLE_COMPACT:
  *     auto-compaction on or off (any one turning it off wins; off also turns
  *     idle compaction off)
+ *   - the window Claude Code uses for `auto`, per model, from the flags it
+ *     caches in `~/.claude.json` (see `readTunedAutoCompactWindows`)
  *   - `autoCompactWindow` (top level) and `modelSettings.<model>.autoCompactWindow`
  *     (written by `/autocompact`; "auto" means the model's tuned default),
  *     layered the way Claude Code 2.1.302 does it: files from user to local,
@@ -956,6 +958,7 @@ export function readCompactionSettings(
     }
   }
 
+  const tunedAutoCompactWindows = readTunedAutoCompactWindows(join(homedir(), '.claude.json'));
   const idleMin = tokens(variable('CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS'));
   const envWindow = parseAutoCompactWindowVariable(variable('CLAUDE_CODE_AUTO_COMPACT_WINDOW'));
   const pctRaw = Number(variable('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'));
@@ -964,6 +967,7 @@ export function readCompactionSettings(
     autoCompactEnabled,
     ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
     ...(Object.keys(modelAutoCompactWindows).length > 0 ? { modelAutoCompactWindows } : {}),
+    ...(tunedAutoCompactWindows !== undefined ? { tunedAutoCompactWindows } : {}),
     ...(envWindow.current !== undefined ? { envAutoCompactWindow: envWindow.current } : {}),
     ...(envWindow.legacy !== undefined && envWindow.legacy !== envWindow.current
       ? { envAutoCompactWindowLegacy: envWindow.legacy }
@@ -975,6 +979,44 @@ export function readCompactionSettings(
       : IDLE_COMPACT_MIN_TOKENS,
     disable1m: flag(variable('CLAUDE_CODE_DISABLE_1M_CONTEXT')),
   };
+}
+
+/** The flag that holds Claude Code's `auto` window per model (an internal name) */
+const TUNED_WINDOWS_FLAG = 'tengu_glimmering_blanket';
+
+/** Where `~/.claude.json` keeps the flags it caches, newest store first */
+const FLAG_STORES: readonly string[] = ['cachedFeatureFlags', 'cachedGrowthBookFeatures'];
+
+/**
+ * The window Claude Code uses for `auto` on each model, as it caches it from
+ * Anthropic's servers in `~/.claude.json`: the `windows` object of the
+ * `tengu_glimmering_blanket` flag (model ID to tokens; 400,000 for the
+ * current 1M models when read in Claude Code 2.1.345). The name is internal
+ * to Claude Code, so every step is optional. A flag that is present settles
+ * the question even when it lists no model; values outside Claude Code's
+ * window range (100,000 to 1,000,000) are left out.
+ *
+ * @param path - Path of `.claude.json`
+ * @returns Model ID to tokens, or undefined when no such flag can be read
+ */
+export function readTunedAutoCompactWindows(path: string): Record<string, number> | undefined {
+  const record = readJsonRecord(path);
+  if (!record) return undefined;
+  for (const store of FLAG_STORES) {
+    const flags = record[store];
+    if (!flags || typeof flags !== 'object') continue;
+    const flag = (flags as Record<string, unknown>)[TUNED_WINDOWS_FLAG];
+    const windows = flag && typeof flag === 'object' ? (flag as Record<string, unknown>).windows : undefined;
+    if (!windows || typeof windows !== 'object' || Array.isArray(windows)) continue;
+    const table: Record<string, number> = {};
+    for (const [model, value] of Object.entries(windows as Record<string, unknown>)) {
+      if (typeof value === 'number' && Number.isInteger(value) && value >= 100_000 && value <= 1_000_000) {
+        table[model] = value;
+      }
+    }
+    return table;
+  }
+  return undefined;
 }
 
 /**

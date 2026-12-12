@@ -22,7 +22,10 @@ import { compareVersions } from './built-in-tools.ts';
 import { crustsSessionsDir, loadCompactAssistConfig, stripBom } from './config.ts';
 import { loadSessionSummaries } from './session-summary.ts';
 import { detectStatusHooks, statusHookCommandProblem } from './hooks.ts';
-import { compactAssistCommandProblem, describeAutoCompactWindow, detectCompactAssistHooks } from './compact-assist.ts';
+import {
+  compactAssistCommandProblem, describeAutoCompactWindow, describeFallbackRun, detectCompactAssistHooks, findFallbackRun,
+  readCompactAssistLog,
+} from './compact-assist.ts';
 import { VERSION } from './version.ts';
 import type { SessionInfo } from './types.ts';
 
@@ -283,6 +286,11 @@ export interface CompactAssistContext {
   window: string;
   /** Whether Claude Code's auto-compaction is on */
   autoCompactEnabled: boolean;
+  /**
+   * A warning when a session's latest automatic compactions all came before
+   * Claude was asked (see `findFallbackRun`); absent or null when there is none
+   */
+  fallbackWarning?: string | null;
 }
 
 /**
@@ -294,8 +302,10 @@ export interface CompactAssistContext {
  * off, when it is switched on but its hooks are gone (the auto-inject
  * advisory then speaks again, since nothing prepares a compaction), when
  * the hook commands would fail here (every tool batch would then
- * end with a hook error), and when Claude Code's auto-compaction is off, in
- * which case only a manual /compact receives the instructions.
+ * end with a hook error), when Claude Code's auto-compaction is off, in
+ * which case only a manual /compact receives the instructions, and when the
+ * log shows a session's latest automatic compactions all came before Claude
+ * was asked (the compaction point crusts reads is too late).
  *
  * @param settings - Parsed settings.json, or null when missing or unreadable
  * @param context - crusts' own state and the checks that touch the machine
@@ -328,17 +338,22 @@ export function checkCompactAssist(settings: Record<string, unknown> | null, con
     return { name, status: 'warn', detail: 'Installed, but auto-compaction is off in Claude Code, so only a manual /compact receives the instructions.' };
   }
   const midTurn = hooks.midTurn ? '' : ' The mid-turn request (PostToolBatch) is not installed; run `claude-crusts hooks compact enable` again to add it.';
+  if (context.fallbackWarning) {
+    return { name, status: 'warn', detail: `Installed, but compactions are not receiving instructions Claude writes. ${context.fallbackWarning} Auto-compact window: ${context.window}.${midTurn}` };
+  }
   return { name, status: 'pass', detail: `Installed: compactions receive instructions Claude writes for them. Auto-compact window: ${context.window}.${midTurn}` };
 }
 
 /** Report the compact assist install state from ~/.claude/settings.json. */
 function checkCompactAssistInstall(): DoctorCheck {
   const compaction = readCompactionSettings();
+  const run = findFallbackRun(readCompactAssistLog());
   return checkCompactAssist(readSettings(), {
     enabled: loadCompactAssistConfig().enabled,
     commandProblem: compactAssistCommandProblem,
     window: describeAutoCompactWindow(compaction),
     autoCompactEnabled: compaction.autoCompactEnabled,
+    fallbackWarning: run ? describeFallbackRun(run) : null,
   });
 }
 

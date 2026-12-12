@@ -51,6 +51,10 @@
  * a window is open (a larger `/autocompact` window, or a 1M window crusts
  * could only see once a response passed 200K), the requests are placed
  * again for the new point; the block already written serves until then.
+ * When Claude Code compacts well before the point the settings give (a
+ * window set for one launch, or one set from Anthropic's servers that crusts
+ * cannot read), the point it compacted at is kept for the session and the
+ * requests are placed before it (`withObservedCompaction`).
  *
  * Hook runs of one session can overlap (a prompt submitted while a tool
  * batch ends, a background summary starting during a turn), so the
@@ -67,7 +71,9 @@ import {
 } from 'fs';
 import { basename, dirname, join } from 'path';
 import chalk from 'chalk';
-import { parseSession, collectObservedMcpServers, readCompactionSettings, readSettingsModels } from './scanner.ts';
+import {
+  parseSession, collectObservedMcpServers, readCompactionSettings, readSettingsModels, IDLE_COMPACTION_NOTICES,
+} from './scanner.ts';
 import { deriveProjectPath, gatherConfigData, sessionProjectPath } from './analyzer.ts';
 import { classifySession } from './classifier.ts';
 import { detectWaste, compactTargets } from './waste-detector.ts';
@@ -77,7 +83,9 @@ import {
 } from './config.ts';
 import type { CompactAssistConfig } from './config.ts';
 import {
-  effectiveInput, isZeroedUsageCopy, resolveCompactionModel, resolveContextLimitWithSignal, tokenizerFactor,
+  AUTOCOMPACT_BUFFER_TOKENS, DEFAULT_CONTEXT_LIMIT, TUNED_AUTO_WINDOW_SINCE, TUNED_AUTO_WINDOW_TOKENS, canonicalModelName,
+  effectiveInput, getNativeContextLimit, isZeroedUsageCopy, resolveCompactionModel, resolveContextLimitWithSignal,
+  tokenizerFactor, tunedAutoCompactWindow,
 } from './model-context.ts';
 import type { UsageLike } from './model-context.ts';
 import { formatTokens, promptSkipReason } from './auto-inject.ts';
@@ -197,6 +205,24 @@ const MAX_MARGIN_SHARE = 0.5;
 
 /** Tokens counted for an image or document in a tool result, whose bytes say little about its size in tokens */
 const MEDIA_BLOCK_TOKENS = 1_600;
+
+/**
+ * How far back from the end of the transcript the prepare hook looks for the
+ * newest compaction boundary, to learn where Claude Code compacted. Right
+ * after a compaction the boundary is near the end; later in the window it
+ * has been seen already.
+ */
+const OBSERVE_BOUNDARY_BYTES = 1024 * 1024;
+
+/**
+ * Automatic compactions in a row that received computed instructions, with
+ * no request to Claude between them, from which status and doctor warn: the
+ * requests came after the point where Claude Code compacted.
+ */
+export const FALLBACK_ALARM_RUN = 3;
+
+/** Days after its latest compaction that such a run is still reported */
+export const FALLBACK_ALARM_DAYS = 7;
 
 /** Days a session's state file is kept after its last change */
 const STATE_KEPT_DAYS = 30;
@@ -395,6 +421,159 @@ function acquireStateLock(sessionId: string): (() => void) | null {
       }
       if (Date.now() >= deadline) return null;
       sleepSync(LOCK_RETRY_MS);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Where Claude Code compacted
+// ---------------------------------------------------------------------------
+
+/**
+ * The newest automatic compaction the prepare hook saw in a session. Kept in
+ * its own file, since the session's state is removed at every compaction.
+ */
+export interface ObservedCompaction {
+  /** When the compaction boundary was written (ISO) */
+  at: string;
+  /** Claude Code's size of the window just before it compacted, in tokens */
+  preTokens: number;
+  /** Model of the newest response when the compaction was seen */
+  modelId?: string;
+  /**
+   * The compaction point crusts computed from the settings at that moment. The
+   * observation stands only while the settings give the same point: a window
+   * changed since (`/autocompact`, a settings edit) makes it void.
+   */
+  computedTrigger: number;
+  /** When the session was told that Claude Code compacted before crusts' first request point (ISO) */
+  noticedAt?: string;
+}
+
+/**
+ * Path of a session's observed-compaction file.
+ *
+ * @param sessionId - Sanitised session id (it holds no dot, so the name cannot meet a state file's)
+ * @returns `<crusts dir>/compact/<session>.observed.json`
+ */
+function observedPath(sessionId: string): string {
+  return join(crustsCompactDir(), `${sessionId}.observed.json`);
+}
+
+/**
+ * Load the newest automatic compaction seen in a session.
+ *
+ * @param sessionId - Sanitised session id
+ * @returns The observation, or null when there is none or the file is not valid
+ */
+export function loadObservedCompaction(sessionId: string): ObservedCompaction | null {
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(observedPath(sessionId), 'utf-8'));
+    if (typeof parsed !== 'object' || parsed === null) return null;
+    const o = parsed as Record<string, unknown>;
+    if (typeof o.at !== 'string') return null;
+    if (typeof o.preTokens !== 'number' || !Number.isFinite(o.preTokens) || o.preTokens <= 0) return null;
+    if (typeof o.computedTrigger !== 'number' || !Number.isFinite(o.computedTrigger)) return null;
+    return {
+      at: o.at,
+      preTokens: o.preTokens,
+      ...(typeof o.modelId === 'string' && o.modelId ? { modelId: o.modelId } : {}),
+      computedTrigger: o.computedTrigger,
+      ...(typeof o.noticedAt === 'string' ? { noticedAt: o.noticedAt } : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Keep the newest automatic compaction seen in a session. Best effort: the
+ * hook goes on without it.
+ *
+ * @param sessionId - Sanitised session id
+ * @param observed - The observation
+ */
+export function saveObservedCompaction(sessionId: string, observed: ObservedCompaction): void {
+  try {
+    writeFileAtomic(observedPath(sessionId), JSON.stringify(observed, null, 2) + '\n');
+  } catch { /* a folder that cannot be written */ }
+}
+
+/** The newest compaction boundary near the end of a transcript. */
+export interface BoundarySighting {
+  /** When the boundary was written (ISO) */
+  at: string;
+  /** Claude Code's size of the window just before the compaction, in tokens */
+  preTokens: number;
+  /** What fired it, as Claude Code recorded it (`auto`, `manual`) */
+  trigger: string;
+  /** Claude Code's notice that it compacted while the session was idle follows the boundary */
+  idle: boolean;
+}
+
+/**
+ * Read the newest compaction boundary of the main conversation from the end
+ * of a transcript, without parsing the file.
+ *
+ * One read of at most `maxBytes` from the end; lines are tested as text
+ * before any is parsed. A notice that the compaction ran while the session
+ * was idle (`IDLE_COMPACTION_NOTICES`) after the boundary marks it as idle:
+ * such a compaction fires below the compaction point and says nothing about
+ * it.
+ *
+ * @param path - Transcript path
+ * @param maxBytes - How far back to look (default OBSERVE_BOUNDARY_BYTES)
+ * @returns The boundary, or null when the part read holds none that is usable
+ */
+export function readNewestBoundary(path: string, maxBytes: number = OBSERVE_BOUNDARY_BYTES): BoundarySighting | null {
+  let fd: number | null = null;
+  try {
+    const size = statSync(path).size;
+    const length = Math.min(size, maxBytes);
+    if (length <= 0) return null;
+    const start = size - length;
+    fd = openSync(path, 'r');
+    const buffer = Buffer.alloc(length);
+    const bytesRead = readSync(fd, buffer, 0, length, start);
+    const lines = buffer.subarray(0, bytesRead).toString('utf8').split('\n');
+    // The part read starts mid-line unless it starts the file.
+    if (start > 0) lines.shift();
+    let idle = false;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]!;
+      const maybeBoundary = line.includes('"compact_boundary"');
+      const maybeNotice = !maybeBoundary && line.includes('"informational"')
+        && IDLE_COMPACTION_NOTICES.some((notice) => line.includes(notice));
+      if (!maybeBoundary && !maybeNotice) continue;
+      let record: Record<string, unknown>;
+      try {
+        record = JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        continue; // a line still being written
+      }
+      if (record.isSidechain === true || record.type !== 'system') continue;
+      if (record.subtype === 'informational') {
+        const content = record.content;
+        if (typeof content === 'string' && IDLE_COMPACTION_NOTICES.some((notice) => content.startsWith(notice))) idle = true;
+        continue;
+      }
+      if (record.subtype !== 'compact_boundary') continue;
+      const meta = record.compactMetadata as { preTokens?: unknown; trigger?: unknown } | undefined;
+      const pre = meta?.preTokens;
+      if (typeof record.timestamp !== 'string' || typeof pre !== 'number' || !Number.isFinite(pre) || pre <= 0) return null;
+      return {
+        at: record.timestamp,
+        preTokens: Math.round(pre),
+        trigger: typeof meta?.trigger === 'string' ? meta.trigger : 'unknown',
+        idle,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* a read-only handle */ }
     }
   }
 }
@@ -884,6 +1063,90 @@ export interface PrepareGate {
   lateGate: number;
   /** Growth since the first block, in tokens, from which a new one is worth asking for */
   refreshGrowth: number;
+  /** The auto-compact window the points were placed for (default: `limit`) */
+  window?: number;
+  /** The headroom buffer below that window (default: AUTOCOMPACT_BUFFER_TOKENS) */
+  bufferTokens?: number;
+  /**
+   * When the trigger is the point where Claude Code compacted this session
+   * (see `withObservedCompaction`): the time of that compaction (ISO).
+   * Absent when the trigger comes from the settings.
+   */
+  observedAt?: string;
+}
+
+/**
+ * Place the request points before a compaction point.
+ *
+ * The late point comes the margin before the trigger: by default `max(20K,
+ * 10% of the auto-compact window)`, never more than half the trigger. The
+ * early point is the earliest start of a background summary, `(window -
+ * 20K) * (1 - BACKGROUND_SUMMARY_SHARE)` and never past the trigger, less
+ * `max(20K, 5% of the window)`, for windows of BACKGROUND_SUMMARY_MIN_WINDOW
+ * and up.
+ *
+ * @param limit - The context window, in tokens
+ * @param trigger - Token level at which Claude Code compacts
+ * @param window - The auto-compact window
+ * @param bufferTokens - The headroom buffer below that window
+ * @param config - Compact assist configuration
+ * @returns The request points
+ */
+function placeRequestPoints(
+  limit: number,
+  trigger: number,
+  window: number,
+  bufferTokens: number,
+  config: CompactAssistConfig,
+): PrepareGate {
+  const margin = Math.min(config.marginTokens ?? Math.max(20_000, 0.10 * window), trigger * MAX_MARGIN_SHARE);
+  const lateGate = Math.round(trigger - margin);
+
+  let earlyGate: number | null = null;
+  if (window >= BACKGROUND_SUMMARY_MIN_WINDOW) {
+    const earliestStart = Math.min(
+      (window - BACKGROUND_OUTPUT_HEADROOM_TOKENS) * (1 - BACKGROUND_SUMMARY_SHARE),
+      trigger,
+    );
+    const early = Math.round(earliestStart - Math.max(20_000, 0.05 * window));
+    if (early > 0 && early < lateGate) earlyGate = early;
+  }
+  return { limit, trigger, earlyGate, lateGate, refreshGrowth: Math.round(margin / 2), window, bufferTokens };
+}
+
+/**
+ * Move the request points down to where Claude Code compacted this session,
+ * when that was well before the point the settings give.
+ *
+ * Claude Code can compact earlier than its settings files say: Anthropic
+ * tunes the `auto` window from its servers, and a launch flag sets one that
+ * no file shows. The newest automatic compaction the prepare hook saw then
+ * stands for the compaction point, and the window is taken as that point
+ * plus the buffer, so both request points come before it. It counts only
+ * when it was more than the late margin below the computed trigger (an
+ * ordinary compaction lands a little above the trigger, since it fires at a
+ * turn boundary), for the same model, and while the settings still give the
+ * trigger they gave when it was seen. The points are never moved up: a
+ * compaction later than expected leaves them where the settings put them.
+ *
+ * @param gate - Request points placed from the settings (see `resolvePrepareGate`)
+ * @param observed - The newest automatic compaction seen in the session
+ * @param modelId - Model of the newest response
+ * @param config - Compact assist configuration
+ * @returns The gate, moved when the observation applies, else unchanged
+ */
+export function withObservedCompaction(
+  gate: PrepareGate,
+  observed: ObservedCompaction | null,
+  modelId: string | undefined,
+  config: CompactAssistConfig,
+): PrepareGate {
+  if (!observed || observed.computedTrigger !== gate.trigger) return gate;
+  if (observed.modelId && modelId && canonicalModelName(observed.modelId) !== canonicalModelName(modelId)) return gate;
+  if (gate.trigger - observed.preTokens <= gate.trigger - gate.lateGate) return gate;
+  const bufferTokens = gate.bufferTokens ?? AUTOCOMPACT_BUFFER_TOKENS;
+  const window = Math.min(gate.window ?? gate.limit, observed.preTokens + bufferTokens);
+  return { ...placeRequestPoints(gate.limit, observed.preTokens, window, bufferTokens, config), observedAt: observed.at };
 }
 
 /**
@@ -891,15 +1154,17 @@ export interface PrepareGate {
  * it at which Claude is asked for the block.
  *
  * The trigger is the classifier's compaction model (`resolveCompactionModel`
- * with Claude Code's own settings), resolved here from the newest response
- * alone. The late point comes `marginTokens` before it: by default `max(20K,
- * 10% of the auto-compact window)`, the margin the auto-inject advisory uses,
- * and never more than half the trigger, so a margin set too large cannot
- * move the request to the start of every window.
+ * with Claude Code's own settings, its `auto` window included), resolved
+ * here from the newest response alone. The late point comes `marginTokens`
+ * before it: by default `max(20K, 10% of the auto-compact window)`, the
+ * margin the auto-inject advisory uses, and never more than half the
+ * trigger, so a margin set too large cannot move the request to the start of
+ * every window.
  * The early point (see the file header) is the earliest start of a
  * background summary, `(window - 20K) * (1 - BACKGROUND_SUMMARY_SHARE)` and
  * never past the trigger, less `max(20K, 5% of the window)`.
- * A window set for one launch with `--autocompact` cannot be seen from here.
+ * A window set for one launch with `--autocompact` cannot be seen from here;
+ * `withObservedCompaction` corrects for one once the session has compacted.
  *
  * @param tail - The newest response read from the transcript
  * @param liveTokens - The window size to judge
@@ -923,20 +1188,7 @@ export function resolvePrepareGate(
   }).limit;
   const model = resolveCompactionModel(limit, tail.modelId, liveTokens, settings, 'unknown', tail.version);
   if (model.trigger === null) return null;
-  const window = model.autoCompactWindow;
-  const margin = Math.min(config.marginTokens ?? Math.max(20_000, 0.10 * window), model.trigger * MAX_MARGIN_SHARE);
-  const lateGate = Math.round(model.trigger - margin);
-
-  let earlyGate: number | null = null;
-  if (window >= BACKGROUND_SUMMARY_MIN_WINDOW) {
-    const earliestStart = Math.min(
-      (window - BACKGROUND_OUTPUT_HEADROOM_TOKENS) * (1 - BACKGROUND_SUMMARY_SHARE),
-      model.trigger,
-    );
-    const early = Math.round(earliestStart - Math.max(20_000, 0.05 * window));
-    if (early > 0 && early < lateGate) earlyGate = early;
-  }
-  return { limit, trigger: model.trigger, earlyGate, lateGate, refreshGrowth: Math.round(margin / 2) };
+  return placeRequestPoints(limit, model.trigger, model.autoCompactWindow, model.bufferTokens, config);
 }
 
 /** What the prepare hook does on one run. */
@@ -1138,10 +1390,58 @@ export function buildPrepareNudge(
   ].join('\n');
 }
 
-/** The JSON a prepare hook prints when it asks. */
+/**
+ * The JSON a prepare hook prints: a request for the block (both fields), or
+ * a notice for the person alone (`systemMessage` only).
+ */
 export interface PrepareResponse {
   systemMessage: string;
-  hookSpecificOutput: { hookEventName: 'UserPromptSubmit' | 'PostToolBatch'; additionalContext: string };
+  hookSpecificOutput?: { hookEventName: 'UserPromptSubmit' | 'PostToolBatch'; additionalContext: string };
+}
+
+/**
+ * The line that tells the person, once per session, that Claude Code
+ * compacted well before the point its settings give, so the requests now
+ * follow the point it compacted at.
+ *
+ * @param observedTokens - Claude Code's size of the window when it compacted
+ * @param computedTrigger - The compaction point the settings give
+ * @returns The notice
+ */
+export function observedCompactionNotice(observedTokens: number, computedTrigger: number): string {
+  return `claude-crusts: Claude Code compacted this session at about ${formatTokens(observedTokens)} tokens, before the ${formatTokens(computedTrigger)} its settings give (a launch flag, or a window set from Anthropic's servers). Compact assist now asks for the instructions before that point; \`claude-crusts hooks compact status\` shows the windows it reads.`;
+}
+
+/**
+ * Look for a compaction of this session that has not been recorded yet, and
+ * record it: an automatic one, not one that ran while the session was idle
+ * and not a `/compact`, newer than the one recorded.
+ *
+ * @param transcript - The session's transcript
+ * @param sessionId - Sanitised session id
+ * @param modelId - Model of the newest response
+ * @param computedTrigger - The compaction point the settings give now
+ * @returns The newest automatic compaction recorded for the session, or null
+ */
+function observeCompaction(
+  transcript: string,
+  sessionId: string,
+  modelId: string | undefined,
+  computedTrigger: number,
+): ObservedCompaction | null {
+  const previous = loadObservedCompaction(sessionId);
+  const sighting = readNewestBoundary(transcript);
+  if (!sighting || sighting.trigger !== 'auto' || sighting.idle) return previous;
+  if (previous && sighting.at <= previous.at) return previous;
+  const observed: ObservedCompaction = {
+    at: sighting.at,
+    preTokens: sighting.preTokens,
+    ...(modelId ? { modelId } : {}),
+    computedTrigger,
+    ...(previous?.noticedAt ? { noticedAt: previous.noticedAt } : {}),
+  };
+  saveObservedCompaction(sessionId, observed);
+  return observed;
 }
 
 /**
@@ -1213,8 +1513,20 @@ function prepareWithState(
   // Project settings belong to the folder the session started in.
   const folder = transcriptStartFolder(transcript) ?? deriveProjectPath(transcript)
     ?? (typeof payload.cwd === 'string' && payload.cwd && existsSync(payload.cwd) ? payload.cwd : undefined);
-  const gate = resolvePrepareGate(tail, estimated, folder, config);
-  if (!gate) return null;
+  const computed = resolvePrepareGate(tail, estimated, folder, config);
+  if (!computed) return null;
+  // Where Claude Code compacted this session corrects a point the settings
+  // place too late. A compaction not yet seen can only be in the transcript
+  // when this window has no request yet or a boundary has come since it.
+  const observed = state === null || tail.compacted
+    ? observeCompaction(transcript, sessionId, tail.modelId, computed.trigger)
+    : loadObservedCompaction(sessionId);
+  const gate = withObservedCompaction(computed, observed, tail.modelId, config);
+  let notice: string | null = null;
+  if (gate.observedAt !== undefined && observed && !observed.noticedAt) {
+    notice = observedCompactionNotice(observed.preTokens, computed.trigger);
+    saveObservedCompaction(sessionId, { ...observed, noticedAt: new Date(now).toISOString() });
+  }
   // A window holds no more than its limit, whatever the size of a tool result suggests.
   const liveTokens = Math.min(estimated, Math.max(gate.limit, tail.liveTokens));
 
@@ -1236,7 +1548,7 @@ function prepareWithState(
     newId: newBlockId,
   });
   if (decision.state !== state) savePrepareState(sessionId, decision.state);
-  if (decision.ask === null || !decision.state) return null;
+  if (decision.ask === null || !decision.state) return notice ? { systemMessage: notice } : null;
 
   appendCompactAssistLog({
     ts: new Date(now).toISOString(), sessionId, event: 'nudge', trigger: event, tokens: Math.round(liveTokens),
@@ -1244,8 +1556,9 @@ function prepareWithState(
   const asked = decision.ask === 'rewrite'
     ? 'Asked Claude to bring the compaction instructions up to date.'
     : 'Asked Claude to write the compaction instructions.';
+  const point = gate.observedAt !== undefined ? 'compacted this session at' : 'compacts at';
   return {
-    systemMessage: `claude-crusts: context at about ${formatTokens(liveTokens)} tokens; Claude Code compacts at about ${formatTokens(gate.trigger)}. ${asked}`,
+    systemMessage: `claude-crusts: context at about ${formatTokens(liveTokens)} tokens; Claude Code ${point} about ${formatTokens(gate.trigger)}. ${asked}${notice ? ` ${notice}` : ''}`,
     hookSpecificOutput: {
       hookEventName: event,
       additionalContext: buildPrepareNudge(decision.state.id, liveTokens, gate.trigger, decision.ask, decision.state.nudges),
@@ -1608,7 +1921,48 @@ export function disableCompactAssist(settingsPath: string = CLAUDE_SETTINGS_PATH
 }
 
 /**
- * One line on the auto-compact window the user-level settings set.
+ * What Claude Code's `auto` window comes to for models whose entry says
+ * `auto`: `auto for a, b, which Claude Code sets to 400K`, or per group of
+ * models when their windows differ.
+ *
+ * Each model is taken at its native context window (200K when crusts knows
+ * of no larger one), on a current Claude Code (see `tunedAutoCompactWindow`).
+ *
+ * @param models - Model IDs, as written in the settings
+ * @param settings - Compaction settings, for Claude Code's cached table
+ * @returns The description
+ */
+function describeAutoFor(models: string[], settings: CompactionSettings): string {
+  const groups = new Map<string, string[]>();
+  for (const model of models) {
+    const limit = getNativeContextLimit(model) ?? DEFAULT_CONTEXT_LIMIT;
+    const window = tunedAutoCompactWindow(limit, model, settings);
+    const value = window < limit ? formatTokens(window) : 'the whole window';
+    groups.set(value, [...(groups.get(value) ?? []), model]);
+  }
+  const [only] = groups.keys();
+  if (groups.size === 1 && only !== undefined) return `auto for ${models.join(', ')}, which Claude Code sets to ${only}`;
+  return `auto for ${[...groups].map(([value, names]) => `${names.join(', ')} (Claude Code: ${value})`).join(', ')}`;
+}
+
+/**
+ * Where crusts took Claude Code's `auto` windows from.
+ *
+ * @param settings - Compaction settings
+ * @returns A short clause
+ */
+function tunedWindowSource(settings: CompactionSettings): string {
+  return settings.tunedAutoCompactWindows !== undefined
+    ? "Claude Code's own windows read from ~/.claude.json"
+    : `not listed in ~/.claude.json, so ${formatTokens(TUNED_AUTO_WINDOW_TOKENS)} is assumed for current 1M models on Claude Code ${TUNED_AUTO_WINDOW_SINCE} and later`;
+}
+
+/**
+ * One line on the auto-compact window each model gets from the user-level
+ * settings: the environment variable, the windows set per model, the
+ * top-level window, and Claude Code's own `auto` window where a model's
+ * entry says `auto` or nothing is set. A per-model `auto` outranks the
+ * top-level window, so a top-level window can apply to no model in use.
  *
  * @param settings - Compaction settings (see `readCompactionSettings`)
  * @returns The description
@@ -1616,13 +1970,94 @@ export function disableCompactAssist(settingsPath: string = CLAUDE_SETTINGS_PATH
 export function describeAutoCompactWindow(settings: CompactionSettings): string {
   if (!settings.autoCompactEnabled) return 'auto-compaction is off in Claude Code, so only a manual /compact runs';
   if (settings.envAutoCompactWindow) return `${formatTokens(settings.envAutoCompactWindow)} (CLAUDE_CODE_AUTO_COMPACT_WINDOW)`;
-  const perModel = Object.entries(settings.modelAutoCompactWindows ?? {})
+  const entries = Object.entries(settings.modelAutoCompactWindows ?? {});
+  const parts = entries
     .filter((entry): entry is [string, number] => typeof entry[1] === 'number')
     .map(([model, window]) => `${formatTokens(window)} for ${model}`);
-  const parts = [...perModel];
-  if (settings.autoCompactWindow) parts.push(`${formatTokens(settings.autoCompactWindow)} for ${perModel.length > 0 ? 'other models' : 'every model'}`);
-  if (parts.length > 0) return parts.join(', ');
-  return 'not set, so Claude Code compacts near the top of the window (set it with /autocompact, for example /autocompact 400k)';
+  const autoModels = entries.filter(([, window]) => window === 'auto').map(([model]) => model);
+  if (autoModels.length > 0) parts.push(describeAutoFor(autoModels, settings));
+  if (settings.autoCompactWindow) {
+    const outranked = entries.length > 0 ? " (a model's own entry outranks it)" : '';
+    parts.push(`${formatTokens(settings.autoCompactWindow)} for ${entries.length > 0 ? 'other models' : 'every model'}${outranked}`);
+    return parts.join(', ') + (autoModels.length > 0 ? `; ${tunedWindowSource(settings)}` : '');
+  }
+  if (parts.length > 0) return `${parts.join(', ')}, auto for other models; ${tunedWindowSource(settings)}`;
+  return `not set, so Claude Code uses its own auto window: ${formatTokens(TUNED_AUTO_WINDOW_TOKENS)} on current 1M models, the whole window on others; ${tunedWindowSource(settings)}`;
+}
+
+/** A run of automatic compactions of one session that Claude was never asked to prepare. */
+export interface FallbackRun {
+  /** The session, as the log names it */
+  sessionId: string;
+  /** Automatic compactions in the run */
+  count: number;
+  /** When the newest of them asked for its instructions (ISO) */
+  latest: string;
+  /** Lowest window size the log measured at them, in tokens */
+  minTokens?: number;
+  /** Highest window size the log measured at them, in tokens */
+  maxTokens?: number;
+}
+
+/**
+ * Find a session whose latest automatic compactions all received computed
+ * instructions with no request to Claude before any of them: the requests
+ * come after the point where Claude Code compacts, so compact assist does
+ * nothing useful there (seen with Claude Code 2.1.334's 400K `auto` window
+ * on 1M models, which crusts 0.8.3 read as the whole window).
+ *
+ * The log is read newest first. A session's run ends at its newest request
+ * (`nudge`) or block passed on; `/compact` runs are passed over. A run
+ * counts from FALLBACK_ALARM_RUN compactions when its newest is at most
+ * FALLBACK_ALARM_DAYS old.
+ *
+ * @param entries - Log entries, newest first (see `readCompactAssistLog`)
+ * @param now - Clock (ms since epoch)
+ * @returns The run with the newest compaction, or null when there is none
+ */
+export function findFallbackRun(entries: CompactAssistLogEntry[], now: number = Date.now()): FallbackRun | null {
+  const runs = new Map<string, FallbackRun>();
+  const ended = new Set<string>();
+  for (const entry of entries) {
+    if (ended.has(entry.sessionId)) continue;
+    if (entry.event === 'nudge') {
+      ended.add(entry.sessionId);
+      continue;
+    }
+    if (entry.trigger !== 'auto') continue;
+    if (entry.source !== 'computed') {
+      ended.add(entry.sessionId);
+      continue;
+    }
+    const run = runs.get(entry.sessionId) ?? { sessionId: entry.sessionId, count: 0, latest: entry.ts };
+    run.count++;
+    if (entry.tokens !== undefined) {
+      run.minTokens = Math.min(run.minTokens ?? entry.tokens, entry.tokens);
+      run.maxTokens = Math.max(run.maxTokens ?? entry.tokens, entry.tokens);
+    }
+    runs.set(entry.sessionId, run);
+  }
+  const cutoff = now - FALLBACK_ALARM_DAYS * 24 * 60 * 60 * 1000;
+  let best: FallbackRun | null = null;
+  for (const run of runs.values()) {
+    const at = Date.parse(run.latest);
+    if (run.count < FALLBACK_ALARM_RUN || !Number.isFinite(at) || at < cutoff) continue;
+    if (!best || run.latest > best.latest) best = run;
+  }
+  return best;
+}
+
+/**
+ * A fallback run as one sentence.
+ *
+ * @param run - The run (see `findFallbackRun`)
+ * @returns The warning
+ */
+export function describeFallbackRun(run: FallbackRun): string {
+  const at = run.minTokens !== undefined && run.maxTokens !== undefined
+    ? ` at ${formatTokens(run.minTokens)}${run.maxTokens !== run.minTokens ? ` to ${formatTokens(run.maxTokens)}` : ''} tokens`
+    : '';
+  return `The last ${run.count} automatic compactions of session ${run.sessionId.slice(0, 8)} (the newest ${run.latest}) asked for instructions${at} before Claude was ever asked, so they received computed ones: Claude Code compacts before the point claude-crusts reads from the settings.`;
 }
 
 /**
@@ -1663,8 +2098,11 @@ export function compactAssistStatus(settingsPath: string = CLAUDE_SETTINGS_PATH)
   }
 
   console.log(chalk.dim(`  Auto-compact window: ${describeAutoCompactWindow(readCompactionSettings())}`));
-  const last = readCompactAssistLog(1)[0];
+  const log = readCompactAssistLog();
+  const last = log[0];
   if (last) console.log(chalk.dim(`  Last activity: ${describeLogEntry(last)}`));
+  const run = findFallbackRun(log);
+  if (run) console.log(chalk.yellow(`  ${describeFallbackRun(run)}`));
 }
 
 /**

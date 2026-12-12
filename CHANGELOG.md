@@ -10,6 +10,38 @@ summarised in the README and the GitHub release pages.
 
 ## [Unreleased]
 
+### Fixed
+
+- Compact assist asked too late on current 1M models, so every automatic
+  compaction got the computed instructions instead of the block Claude
+  writes. Since Claude Code 2.1.334, the `auto` auto-compact window (the one
+  in force when nothing is set, and for a per-model `auto` entry) is near
+  400K on most current 1M models, and they compact at about 367K. crusts
+  read `auto` as the whole 1M window and expected about 967K, so its
+  requests came after the compaction. crusts now reads the window Claude
+  Code uses from the settings it caches in `~/.claude.json`, and assumes
+  400K for current 1M models on Claude Code 2.1.334 and later when they are
+  not there. A window you set (`/autocompact`, `autoCompactWindow`,
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW`) still wins, and so does a per-model
+  `auto` entry over a top-level window, as in Claude Code. The analysis, the
+  advisory and the recommendations read the same compaction point.
+- `hooks compact status` and `doctor` said "500K for every model" when
+  every model had its own `auto` entry, which outranks the top-level window.
+  They now name each model's window, what Claude Code sets the `auto` ones
+  to, and where crusts read it.
+
+### Added
+
+- Compact assist learns where Claude Code compacted. When a session
+  compacts automatically well before the point crusts computed (a window
+  set for one launch with `claude --autocompact`, or a new window set from
+  Anthropic's servers), the next requests come before the point it
+  compacted at, and crusts says so once in the session. It only moves the
+  requests earlier, and only while the settings give the same point.
+- `hooks compact status` and `doctor` warn when a session's latest
+  automatic compactions all came before Claude was asked, so they received
+  computed instructions.
+
 ## [0.8.3] - 2026-11-19
 
 claude-crusts 0.8.3 stops counting conversation that was rewound away, and
