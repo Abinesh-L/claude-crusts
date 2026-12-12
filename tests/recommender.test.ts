@@ -11,11 +11,12 @@
  * expectations (generateRecommendations reads the buffer override).
  */
 
-import { describe, test, expect, beforeEach, afterEach } from 'bun:test';
+import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { mkdtempSync, rmSync, writeFileSync } from 'fs';
 import { join } from 'path';
 import { tmpdir } from 'os';
-import { generateRecommendations } from '../src/recommender.ts';
+import { generateFixPrompts, generateRecommendations } from '../src/recommender.ts';
+import { renderAnalysis } from '../src/renderer.ts';
 import { autocompactTrigger, AUTOCOMPACT_BUFFER_TOKENS } from '../src/model-context.ts';
 import type { ClassifiedMessage, CompactionEvent, ConfigData, CrustsBreakdown } from '../src/types.ts';
 
@@ -383,5 +384,72 @@ describe('0.8.1 compaction model in recommendations', () => {
     expect(generateRecommendations(configured, [], emptyConfig(), []).estimated_messages_until_compaction).toBe(8);
     const off = withModel(400_000, false, null);
     expect(generateRecommendations(off, [], emptyConfig(), []).estimated_messages_until_compaction).toBeNull();
+  });
+});
+
+describe('0.8.4 health and the /compact gates follow the auto-compact window', () => {
+  let sandbox: string;
+  let savedOverride: string | undefined;
+  beforeEach(() => {
+    sandbox = mkdtempSync(join(tmpdir(), 'crusts-rec-084-'));
+    savedOverride = process.env.CRUSTS_CONFIG_DIR_OVERRIDE;
+    process.env.CRUSTS_CONFIG_DIR_OVERRIDE = sandbox;
+  });
+  afterEach(() => {
+    if (savedOverride === undefined) delete process.env.CRUSTS_CONFIG_DIR_OVERRIDE;
+    else process.env.CRUSTS_CONFIG_DIR_OVERRIDE = savedOverride;
+    rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  /** A 1M-model breakdown that compacts in Claude Code's 400K auto window, at about 367K. */
+  function onTuned(total: number, trigger: number | null = 367_000): CrustsBreakdown {
+    const bd = breakdownTokens(total, 1_000_000, 50);
+    bd.compaction = {
+      trigger,
+      autoCompactWindow: 400_000,
+      windowSource: trigger === null ? 'disabled' : 'tuned',
+      bufferTokens: 33_000,
+      idle: { enabled: false, minTokens: 200_000, afterMinutes: 54, cacheTtl: '1h', applies: false },
+    };
+    return bd;
+  }
+
+  test('health is the share of the 400K window: 340K is critical, though it is 34% of the model window', () => {
+    expect(generateRecommendations(onTuned(150_000), [], emptyConfig(), []).context_health).toBe('healthy');
+    expect(generateRecommendations(onTuned(220_000), [], emptyConfig(), []).context_health).toBe('warming');
+    expect(generateRecommendations(onTuned(300_000), [], emptyConfig(), []).context_health).toBe('hot');
+    expect(generateRecommendations(onTuned(340_000), [], emptyConfig(), []).context_health).toBe('critical');
+    // Auto-compaction off: the session runs to the whole window, so 340K stays healthy.
+    expect(generateRecommendations(onTuned(340_000, null), [], emptyConfig(), []).context_health).toBe('healthy');
+  });
+
+  test('analyze suggests /compact from half the auto-compact window, and fix offers its block', () => {
+    const report = generateRecommendations(onTuned(300_000), [], emptyConfig(), []);
+    const compact = report.recommendations.find((r) => r.action === '/compact');
+    expect(compact?.reason).toContain('Context at 75% of 400K (the auto-compact window).');
+    expect(generateRecommendations(onTuned(150_000), [], emptyConfig(), []).recommendations.some((r) => r.action === '/compact')).toBe(false);
+    // fix: nothing below 50%, a plain /compact from 70% when no waste names a target.
+    expect(generateFixPrompts(onTuned(150_000), [], emptyConfig()).compactCommand).toBeNull();
+    expect(generateFixPrompts(onTuned(300_000), [], emptyConfig()).compactCommand).toBe('/compact');
+  });
+
+  test('the analyze header names the compaction point and the share of the auto-compact window', () => {
+    /** What renderAnalysis prints, without colour codes. */
+    const header = (bd: CrustsBreakdown): string => {
+      const lines: string[] = [];
+      const spy = spyOn(console, 'log').mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(' ')); });
+      try {
+        renderAnalysis(bd, [], generateRecommendations(bd, [], emptyConfig(), []), 'abcdef0123', 'project', 50);
+      } finally {
+        spy.mockRestore();
+      }
+      return lines.join('\n').replace(/\u001b\[[0-9;]*m/g, '');
+    };
+    const out = header(onTuned(300_000));
+    expect(out).toContain('TOTAL: 300,000 / 1,000,000 tokens (30.0%)');
+    expect(out).toContain('COMPACTS AT: ~367,000 (75.0% of the 400K window)');
+    expect(out).toContain('Context health: HOT');
+    // A whole-window session has no such line.
+    expect(header(breakdownTokens(300_000, 1_000_000, 50))).not.toContain('COMPACTS AT');
   });
 });

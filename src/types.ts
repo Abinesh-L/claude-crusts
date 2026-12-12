@@ -395,6 +395,15 @@ export interface CompactionSettings {
    * when the file, the key or a usable value is missing.
    */
   tunedAutoCompactWindows?: Record<string, number>;
+  /**
+   * The share of the window (less 20K of output headroom) before its end at
+   * which Claude Code starts a summary in the background, keyed by window
+   * size in tokens (`"200000"`, `"1000000"`) and `"default"`, as cached in
+   * `~/.claude.json` (`cachedFeatureFlags.tengu_amber_moleskin`, the
+   * interactive `repl` value; 0.15 for 200K and the default, 0.06 for 1M
+   * when read on 2026-12-10). An internal name: absent when it cannot be read.
+   */
+  backgroundSummaryShares?: Record<string, number>;
   /** CLAUDE_CODE_AUTO_COMPACT_WINDOW (floored at 100K, capped at 1M) as
    * Claude Code 2.1.304+ reads it (`k`/`M` suffixes accepted), which takes
    * precedence over every setting */

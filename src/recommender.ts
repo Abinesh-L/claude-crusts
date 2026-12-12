@@ -20,7 +20,7 @@ import type {
 } from './types.ts';
 import { buildCompactFocus } from './optimizer.ts';
 import { countAnalyzedMessages, sessionClaudeMd, claudeMdLabel, CLAUDE_MD_SPLIT_ADVICE } from './classifier.ts';
-import { autocompactTrigger, tokenizerFactor } from './model-context.ts';
+import { autocompactTrigger, compactionWindowUsage, describeWindowShare, tokenizerFactor } from './model-context.ts';
 import { indexToolResults, resultTokens } from './waste-detector.ts';
 import { loadAutocompactBufferTokens } from './config.ts';
 
@@ -28,8 +28,9 @@ import { loadAutocompactBufferTokens } from './config.ts';
  * Resolve the auto-compaction trigger level for this breakdown's window.
  *
  * Auto-compaction fires when the reserved headroom buffer is exhausted:
- * the auto-compact window minus the buffer (167,000 on a 200K window,
- * 967,000 on 1M with no setting), not at a flat 80%. The classifier's
+ * the auto-compact window minus the buffer (167,000 on a 200K window, about
+ * 367,000 on a current 1M model with no setting since Claude Code 2.1.334),
+ * not at a flat 80%. The classifier's
  * compaction model already honours Claude Code's auto-compact window
  * settings and crusts' `autocompactBufferTokens` override; hand-built
  * breakdowns without one fall back to the window minus the buffer.
@@ -57,6 +58,10 @@ const HEALTH_THRESHOLDS = {
 
 /**
  * Determine context health based on usage percentage.
+ *
+ * Callers pass the share of the window Claude Code compacts in
+ * (`compactionWindowUsage`), so a session nearing its compaction point
+ * reads hot or critical whatever the size of the model's whole window.
  *
  * @param usagePercent - Current context usage as a percentage
  * @returns Context health classification
@@ -185,7 +190,8 @@ function recommendCompactCommand(
   breakdown: CrustsBreakdown,
 ): Recommendation[] {
   const ctx = breakdown.currentContext ?? breakdown;
-  if (ctx.total_tokens < breakdown.context_limit * 0.5) return [];
+  const usage = compactionWindowUsage(breakdown);
+  if (usage.percent < 50) return [];
 
   // Share the waste-driven focus-string generator with `fix` block 3 and
   // `optimize`'s compact-focus entry, so all three commands emit the same
@@ -207,7 +213,7 @@ function recommendCompactCommand(
     priority: 1,
     action: '/compact',
     impact: Math.floor(ctx.total_tokens * 0.25),
-    reason: `Context at ${ctx.usage_percentage.toFixed(0)}%. Compaction will summarize older messages and free ~25% of tokens.`,
+    reason: `Context at ${describeWindowShare(usage, 0)}${usage.reduced ? ' (the auto-compact window)' : ''}. Compaction will summarize older messages and free ~25% of tokens.`,
   }];
 }
 
@@ -627,11 +633,10 @@ export function generateRecommendations(
   return {
     recommendations,
     estimated_messages_until_compaction: estimateMessagesUntilCompaction(breakdown),
-    // Post-compaction sessions have `currentContext.usage_percentage` reflecting
-    // the live window. `breakdown.usage_percentage` is the LIFETIME ratio
-    // (cumulative tokens across all compactions) which routinely exceeds 100%
-    // and would misread as "critical" even when the live window is cold.
-    context_health: getContextHealth(breakdown.currentContext?.usage_percentage ?? breakdown.usage_percentage),
+    // The live window (the post-compaction slice when there is one; the
+    // lifetime ratio routinely exceeds 100% and would misread as "critical"
+    // on a cold window), measured against the window Claude Code compacts in.
+    context_health: getContextHealth(compactionWindowUsage(breakdown).percent),
   };
 }
 
@@ -793,7 +798,10 @@ function buildClaudeMdSnippet(
  *
  * Gate: below 50% usage, don't surface a compact suggestion at all. Above
  * 50% with targeted waste, emit the waste-driven focus command. Above 70%
- * with no targetable waste, fall back to a plain `/compact`.
+ * with no targetable waste, fall back to a plain `/compact`. Usage is the
+ * share of the window Claude Code compacts in (`compactionWindowUsage`): a
+ * session that compacts at 367K never reached 50% of a 1M window, so the
+ * block was never offered.
  *
  * @param breakdown - CRUSTS breakdown
  * @param waste - Detected waste items
@@ -803,10 +811,10 @@ function buildCompactCommand(
   breakdown: CrustsBreakdown,
   waste: WasteItem[],
 ): string | null {
-  const ctx = breakdown.currentContext ?? breakdown;
-  if (ctx.usage_percentage < 50) return null;
+  const usage = compactionWindowUsage(breakdown).percent;
+  if (usage < 50) return null;
   const focus = buildCompactFocus(waste);
   if (focus) return focus.text;
-  if (ctx.usage_percentage >= 70) return '/compact';
+  if (usage >= 70) return '/compact';
   return null;
 }

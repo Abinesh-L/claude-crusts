@@ -435,11 +435,13 @@ describe('parseHookPayload', () => {
 });
 
 describe('summarizeStatus', () => {
-  /** A minimal breakdown for the status line. */
+  /** A minimal breakdown for the status line: a 200K window filled to the given percents. */
   function breakdown(pct: number, current?: number): CrustsBreakdown {
     return {
+      context_limit: 200_000,
+      total_tokens: pct * 2_000,
       usage_percentage: pct,
-      currentContext: current === undefined ? undefined : { usage_percentage: current },
+      currentContext: current === undefined ? undefined : { usage_percentage: current, total_tokens: current * 2_000 },
       messages: [{ isAttachment: false }, { isAttachment: true }, { isAttachment: false }],
       compactionEvents: current === undefined ? [] : [{}],
     } as unknown as CrustsBreakdown;
@@ -454,6 +456,18 @@ describe('summarizeStatus', () => {
     const summary = summarizeStatus(breakdown(240, 12));
     expect(summary.health).toBe('healthy');
     expect(summary.line).toBe('CRUSTS: 12.0% (healthy) | 2 msgs | 1 compaction');
+  });
+
+  test('0.8.4: measured against the auto-compact window when it is the smaller one', () => {
+    // 290K on a 1M model that compacts in its 400K auto window: 29% of the model's window, 72.5% of 400K.
+    const onTuned = {
+      ...breakdown(29), context_limit: 1_000_000, total_tokens: 290_000,
+      compaction: { trigger: 367_000, autoCompactWindow: 400_000, windowSource: 'tuned', bufferTokens: 33_000 },
+    } as unknown as CrustsBreakdown;
+    expect(summarizeStatus(onTuned)).toEqual({ usagePercent: 72.5, health: 'hot', line: 'CRUSTS: 72.5% of 400K (hot) | 2 msgs | 0 compactions' });
+    // Auto-compaction off: the session runs to the whole window.
+    const off = { ...onTuned, compaction: { ...(onTuned.compaction as object), trigger: null } } as unknown as CrustsBreakdown;
+    expect(summarizeStatus(off).line).toBe('CRUSTS: 29.0% (healthy) | 2 msgs | 0 compactions');
   });
 });
 

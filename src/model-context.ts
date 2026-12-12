@@ -28,7 +28,7 @@
  */
 
 import { parseContextWindowSize, parseModelHeader } from './calibrator.ts';
-import type { CompactionModel, CompactionSettings } from './types.ts';
+import type { CompactionModel, CompactionSettings, CrustsBreakdown } from './types.ts';
 
 /** Fallback window size for any model that doesn't match a known variant */
 export const DEFAULT_CONTEXT_LIMIT = 200_000;
@@ -61,6 +61,58 @@ export function autocompactTrigger(
   bufferTokens: number = AUTOCOMPACT_BUFFER_TOKENS,
 ): number {
   return Math.max(0, limit - bufferTokens);
+}
+
+/** The live window measured against the window Claude Code compacts in. */
+export interface WindowUsage {
+  /** Tokens in the live window (the window after the last compaction, if any) */
+  tokens: number;
+  /**
+   * The window the session is judged against: the auto-compact window when
+   * Claude Code compacts automatically, else the whole context window
+   */
+  window: number;
+  /** `tokens` as a percent of `window` */
+  percent: number;
+  /** The auto-compact window is smaller than the context window, so it is worth naming */
+  reduced: boolean;
+}
+
+/**
+ * Measure the live window against the window Claude Code compacts in.
+ *
+ * Health, the status line colour, the `fix` and `analyze` gates and the
+ * advisory's threshold read this, not the share of the whole context
+ * window: a session on Claude Code's 400K `auto` window compacts at about
+ * 367K, 37% of a 1M window, and would read "healthy" until it compacted.
+ * Claude Code's own status line percent has counted against the
+ * auto-compact window since 2.1.336 (its changelog: "count against the
+ * auto-compact window, like `/context`"). With auto-compaction off, or no
+ * compaction model (hand-built breakdowns), the window is the context window.
+ *
+ * @param breakdown - The breakdown: its context window, compaction model and live totals
+ * @returns The live tokens, the window, the percent, and whether the window is the smaller one
+ */
+export function compactionWindowUsage(
+  breakdown: Pick<CrustsBreakdown, 'context_limit' | 'compaction' | 'total_tokens' | 'currentContext'>,
+): WindowUsage {
+  const tokens = (breakdown.currentContext ?? breakdown).total_tokens;
+  const limit = breakdown.context_limit;
+  const compaction = breakdown.compaction;
+  const window = compaction && compaction.trigger !== null ? Math.min(compaction.autoCompactWindow, limit) : limit;
+  return { tokens, window, percent: window > 0 ? (tokens / window) * 100 : 0, reduced: window < limit };
+}
+
+/**
+ * A window share as short text: `72.6% of 400K` when the auto-compact window
+ * is the smaller one, else `29.0%` (a share of the whole context window).
+ *
+ * @param usage - The measurement (see `compactionWindowUsage`)
+ * @param digits - Decimal places of the percent
+ * @returns The text
+ */
+export function describeWindowShare(usage: WindowUsage, digits: number = 1): string {
+  return `${usage.percent.toFixed(digits)}%${usage.reduced ? ` of ${Math.round(usage.window / 1000).toLocaleString('en-US')}K` : ''}`;
 }
 
 /** Idle compaction's default size threshold (Claude Code settings docs). */

@@ -851,8 +851,10 @@ export function readSettingsModels(projectPath?: string): string[] {
  *   - `autoCompactEnabled`, DISABLE_AUTO_COMPACT and DISABLE_COMPACT:
  *     auto-compaction on or off (any one turning it off wins; off also turns
  *     idle compaction off)
- *   - the window Claude Code uses for `auto`, per model, from the flags it
- *     caches in `~/.claude.json` (see `readTunedAutoCompactWindows`)
+ *   - the window Claude Code uses for `auto`, per model, and the share at
+ *     which it starts a background summary, per window size, from the flags
+ *     it caches in `~/.claude.json` (see `readTunedAutoCompactWindows`,
+ *     `readBackgroundSummaryShares`)
  *   - `autoCompactWindow` (top level) and `modelSettings.<model>.autoCompactWindow`
  *     (written by `/autocompact`; "auto" means the model's tuned default),
  *     layered the way Claude Code 2.1.302 does it: files from user to local,
@@ -958,7 +960,10 @@ export function readCompactionSettings(
     }
   }
 
-  const tunedAutoCompactWindows = readTunedAutoCompactWindows(join(homedir(), '.claude.json'));
+  // Claude Code's own tables, from the flags it caches (read once).
+  const claudeJson = readJsonRecord(join(homedir(), '.claude.json'));
+  const tunedAutoCompactWindows = claudeJson ? tunedWindowsFrom(claudeJson) : undefined;
+  const backgroundSummaryShares = claudeJson ? summarySharesFrom(claudeJson) : undefined;
   const idleMin = tokens(variable('CLAUDE_CODE_IDLE_COMPACT_MIN_TOKENS'));
   const envWindow = parseAutoCompactWindowVariable(variable('CLAUDE_CODE_AUTO_COMPACT_WINDOW'));
   const pctRaw = Number(variable('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE'));
@@ -968,6 +973,7 @@ export function readCompactionSettings(
     ...(autoCompactWindow !== undefined ? { autoCompactWindow } : {}),
     ...(Object.keys(modelAutoCompactWindows).length > 0 ? { modelAutoCompactWindows } : {}),
     ...(tunedAutoCompactWindows !== undefined ? { tunedAutoCompactWindows } : {}),
+    ...(backgroundSummaryShares !== undefined ? { backgroundSummaryShares } : {}),
     ...(envWindow.current !== undefined ? { envAutoCompactWindow: envWindow.current } : {}),
     ...(envWindow.legacy !== undefined && envWindow.legacy !== envWindow.current
       ? { envAutoCompactWindowLegacy: envWindow.legacy }
@@ -984,8 +990,62 @@ export function readCompactionSettings(
 /** The flag that holds Claude Code's `auto` window per model (an internal name) */
 const TUNED_WINDOWS_FLAG = 'tengu_glimmering_blanket';
 
+/** The flag that holds the background summary's share per window size (an internal name) */
+const SUMMARY_SHARES_FLAG = 'tengu_amber_moleskin';
+
 /** Where `~/.claude.json` keeps the flags it caches, newest store first */
 const FLAG_STORES: readonly string[] = ['cachedFeatureFlags', 'cachedGrowthBookFeatures'];
+
+/**
+ * A flag Claude Code caches in `~/.claude.json`, from the first store that
+ * holds it as an object.
+ *
+ * @param record - Parsed `.claude.json`
+ * @param name - The flag's name
+ * @returns The flag's value, or undefined when no store holds it as an object
+ */
+function cachedFlag(record: Record<string, unknown>, name: string): Record<string, unknown> | undefined {
+  for (const store of FLAG_STORES) {
+    const flags = record[store];
+    if (!flags || typeof flags !== 'object') continue;
+    const flag = (flags as Record<string, unknown>)[name];
+    if (flag && typeof flag === 'object' && !Array.isArray(flag)) return flag as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+/**
+ * The share of the window before its end at which Claude Code starts a
+ * summary in the background, per window size, from the
+ * `tengu_amber_moleskin` flag it caches in `~/.claude.json`: keys are
+ * window sizes in tokens and `default`, each holding a `repl` (interactive)
+ * and an `sdk` value. The interactive value is taken; values outside 0 to
+ * 0.9 are left out. An internal name, so every step is optional.
+ *
+ * @param path - Path of `.claude.json`
+ * @returns Window size (or `default`) to share, or undefined when the flag cannot be read
+ */
+export function readBackgroundSummaryShares(path: string): Record<string, number> | undefined {
+  const record = readJsonRecord(path);
+  return record ? summarySharesFrom(record) : undefined;
+}
+
+/**
+ * The background summary shares in a parsed `.claude.json` (see `readBackgroundSummaryShares`).
+ *
+ * @param record - Parsed `.claude.json`
+ * @returns Window size (or `default`) to share, or undefined when the flag is missing or holds none
+ */
+function summarySharesFrom(record: Record<string, unknown>): Record<string, number> | undefined {
+  const flag = cachedFlag(record, SUMMARY_SHARES_FLAG);
+  if (!flag) return undefined;
+  const shares: Record<string, number> = {};
+  for (const [key, value] of Object.entries(flag)) {
+    const repl = value && typeof value === 'object' ? (value as Record<string, unknown>).repl : undefined;
+    if (typeof repl === 'number' && Number.isFinite(repl) && repl >= 0 && repl <= 0.9) shares[key] = repl;
+  }
+  return Object.keys(shares).length > 0 ? shares : undefined;
+}
 
 /**
  * The window Claude Code uses for `auto` on each model, as it caches it from
@@ -1001,7 +1061,16 @@ const FLAG_STORES: readonly string[] = ['cachedFeatureFlags', 'cachedGrowthBookF
  */
 export function readTunedAutoCompactWindows(path: string): Record<string, number> | undefined {
   const record = readJsonRecord(path);
-  if (!record) return undefined;
+  return record ? tunedWindowsFrom(record) : undefined;
+}
+
+/**
+ * The `auto` windows in a parsed `.claude.json` (see `readTunedAutoCompactWindows`).
+ *
+ * @param record - Parsed `.claude.json`
+ * @returns Model ID to tokens, or undefined when no store holds the flag's `windows` object
+ */
+function tunedWindowsFrom(record: Record<string, unknown>): Record<string, number> | undefined {
   for (const store of FLAG_STORES) {
     const flags = record[store];
     if (!flags || typeof flags !== 'object') continue;

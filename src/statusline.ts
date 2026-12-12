@@ -19,6 +19,7 @@ import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
 import chalk from 'chalk';
 import { crustsConfigPath, stripBom } from './config.ts';
 import { readSettingsForEdit, reportUnreadable, writeSettings } from './hooks.ts';
+import { compactionWindowUsage } from './model-context.ts';
 import type { CrustsBreakdown } from './types.ts';
 
 /** Path to Claude Code's global settings */
@@ -253,13 +254,15 @@ export function statuslineStatus(settingsPath: string = CLAUDE_SETTINGS_PATH): v
  *
  * Output is a single colored glyph + percentage (e.g. `● 42%`). The
  * glyph colour tracks the same HEALTH_THRESHOLDS used by the `status`
- * command: green <50, yellow <70, red <85, bgRed ≥85.
+ * command: green <50, yellow <70, red <85, bgRed ≥85. The percent is the
+ * share of the window Claude Code compacts in (`compactionWindowUsage`), as
+ * Claude Code's own status line percent is since 2.1.336.
  *
  * @param breakdown - Classification result for the active session
  * @returns ANSI-coloured one-line string
  */
 export function renderStatusline(breakdown: CrustsBreakdown): string {
-  const pct = breakdown.currentContext?.usage_percentage ?? breakdown.usage_percentage;
+  const pct = compactionWindowUsage(breakdown).percent;
   const color =
     pct < 50 ? chalk.green :
     pct < 70 ? chalk.yellow :

@@ -496,6 +496,19 @@ describe('0.8.1 review: hook gate and wording', () => {
     expect(promptSkipReason('/newsletter draft')).toBeNull();
   });
 
+  test('0.8.4: an explicit threshold and the texts are shares of the auto-compact window', () => {
+    // 70% of Claude Code's 400K auto window is 280K, well before its 367K trigger.
+    const cfg = { ...DEFAULT_AUTO_INJECT, enabled: true, threshold: 70, thresholdExplicit: true };
+    expect(shouldInject(at(270_000, 367_000, 400_000), cfg, 'sid').inject).toBe(false);
+    const decision = shouldInject(at(290_000, 367_000, 400_000), cfg, 'sid');
+    expect(decision).toEqual({ inject: true, usagePercent: 72.5 });
+    expect(buildUserNotice(at(290_000, 367_000, 400_000), 72.5, '/compact'))
+      .toBe('claude-crusts: context at 72.5% (290K of 400K auto-compact window). Run /compact to choose what stays before Claude Code compacts it.');
+    expect(buildInjectionText(at(290_000, 367_000, 400_000), [], 72.5)).toContain('[claude-crusts advisory] Context is at 72.5% of the auto-compact window.');
+    // With auto-compaction off the whole window counts.
+    expect(buildUserNotice(at(290_000, null, 400_000), 29, '/compact')).toContain('(290K of 1M)');
+  });
+
   test('with auto-compaction off the notice does not promise a compaction', () => {
     const notice = buildUserNotice(at(900_000, null), 90, '/compact');
     expect(notice).toBe('claude-crusts: context at 90.0% (900K of 1M). Run /compact to choose what stays before the window fills.');

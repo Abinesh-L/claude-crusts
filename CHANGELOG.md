@@ -29,6 +29,16 @@ summarised in the README and the GitHub release pages.
   every model had its own `auto` entry, which outranks the top-level window.
   They now name each model's window, what Claude Code sets the `auto` ones
   to, and where crusts read it.
+- Context health, the status line, `status`, `watch` and the advisory
+  measured usage against the model's whole window, so a 1M session at 360K,
+  close to its 367K compaction point, read "healthy" at 36%, and `fix` never
+  offered its `/compact` block (its gate is half the window). They now
+  measure against the window Claude Code compacts in, as its own status line
+  does since 2.1.336: the same session reads 90% of 400K, critical. A set
+  advisory threshold is a share of that window too. With auto-compaction off,
+  or a window as large as the model's, nothing changes. The analysis keeps
+  the share of the whole window on its TOTAL line and adds the compaction
+  point beneath it.
 
 ### Added
 
@@ -41,6 +51,14 @@ summarised in the README and the GitHub release pages.
 - `hooks compact status` and `doctor` warn when a session's latest
   automatic compactions all came before Claude was asked, so they received
   computed instructions.
+- Compact assist asks for an up-to-date block shortly before Claude Code is
+  expected to start its background summary. On the 400K window that start
+  is about 323K, between the early request (284K) and the late one (327K),
+  so the summary read a block from the early request; crusts now asks again
+  at about 308K when the block is older than half the late margin. The share
+  comes from the table Claude Code caches in `~/.claude.json`, else the
+  values last read there. 200K and whole-1M windows keep their two requests:
+  their summary starts after the late one.
 
 ## [0.8.3] - 2026-11-19
 

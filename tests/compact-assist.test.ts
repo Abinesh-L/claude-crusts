@@ -25,6 +25,7 @@ import {
   readCompactAssistLog, readTranscriptTail, renderCompactAssistLog, resolvePrepareGate, savePrepareState,
   FALLBACK_ALARM_DAYS, FALLBACK_ALARM_RUN, appendCompactAssistLog, describeFallbackRun, findFallbackRun,
   loadObservedCompaction, observedCompactionNotice, readNewestBoundary, saveObservedCompaction, withObservedCompaction,
+  BACKGROUND_SUMMARY_SHARES_AS_READ, backgroundSummaryShare,
 } from '../src/compact-assist.ts';
 import type {
   CompactAssistLogEntry, CompactHookPayload, ObservedCompaction, PrepareGate, PrepareState, TranscriptTail,
@@ -250,7 +251,7 @@ describe('resolvePrepareGate', () => {
   test('a 400K auto-compact window moves every point', () => {
     const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 400_000 };
     expect(resolvePrepareGate(tail('claude-fable-5-2'), 100_000, undefined, config, settings, []))
-      .toEqual({ limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, window: 400_000, bufferTokens: 33_000 });
+      .toEqual({ limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, summaryGate: 308_000, window: 400_000, bufferTokens: 33_000 });
   });
 
   test('a window under 200K has the late point only', () => {
@@ -295,7 +296,7 @@ describe('0.8.4 request points before the point Claude Code compacts at', () => 
   test('a native 1M model on Claude Code 2.1.334 or later: its 400K auto window, compacting at 367K', () => {
     const gate = resolvePrepareGate({ modelId: 'claude-fable-5-2', version: '2.1.345', usage }, 100_000, undefined, config, DEFAULT_SETTINGS, []);
     expect(gate).toEqual({
-      limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, window: 400_000, bufferTokens: 33_000,
+      limit: 1_000_000, trigger: 367_000, earlyGate: 284_000, lateGate: 327_000, refreshGrowth: 20_000, summaryGate: 308_000, window: 400_000, bufferTokens: 33_000,
     });
     // A per-model auto entry over a top-level 500K, as on the author's machine, gives the same points.
     const settings = { ...DEFAULT_SETTINGS, autoCompactWindow: 500_000, modelAutoCompactWindows: { 'claude-fable-5-2': 'auto' as const } };
@@ -313,11 +314,17 @@ describe('0.8.4 request points before the point Claude Code compacts at', () => 
 
   test('a compaction far below the computed point moves both request points before it', () => {
     const gate = withObservedCompaction(wholeWindow, seen(369_553), 'claude-fable-5-2', config);
-    // Window = 369,553 + 33K; late = trigger - 10% of it; early = (window - 20K) * 0.8 - 5% of it.
+    // Window = 369,553 + 33K; late = trigger - 10% of it; early = (window - 20K) * 0.8 - 5% of it;
+    // the summary is expected at (window - 20K) * 0.85 = 325,170, so it is asked for 15K before.
     expect(gate).toEqual({
-      limit: 1_000_000, trigger: 369_553, earlyGate: 285_915, lateGate: 329_298, refreshGrowth: 20_128,
+      limit: 1_000_000, trigger: 369_553, earlyGate: 285_915, lateGate: 329_298, refreshGrowth: 20_128, summaryGate: 310_170,
       window: 402_553, bufferTokens: 33_000, observedAt: '2026-12-10T22:00:00.000Z',
     });
+    // The share table the gate was placed with is used again.
+    const read = { default: 0.1 };
+    const placed = withObservedCompaction({ ...wholeWindow, summaryShares: read }, seen(369_553), 'claude-fable-5-2', config);
+    expect(placed).toMatchObject({ trigger: 369_553, summaryShares: read });
+    expect(placed.summaryGate).toBeUndefined();
   });
 
   test('a compaction near the computed point, for another model, or under other settings changes nothing', () => {
@@ -414,6 +421,31 @@ describe('decidePrepare', () => {
     const settled = decide({ gate: double, state: d.state, liveTokens: 335_000, blockPresent: true });
     expect(settled.ask).toBeNull();
     expect(decide({ gate: double, state: settled.state, liveTokens: 360_000 }).ask).toBeNull();
+  });
+
+  test('0.8.4: with a summary point, an up-to-date block is asked for there once, and near the trigger after', () => {
+    const withSummary = { ...double, summaryGate: 308_000 };
+    const early: PrepareState = { ...state, tokens: 285_000, blockSeenAt: '2026-11-19T11:51:00.000Z', blockTokens: 286_000 };
+    // Before the summary point: nothing. A gate without one waits for the late point.
+    expect(decide({ gate: withSummary, state: early, liveTokens: 305_000 }).ask).toBeNull();
+    expect(decide({ gate: double, state: early, liveTokens: 310_000 }).ask).toBeNull();
+    const d = decide({ gate: withSummary, state: early, liveTokens: 310_000 });
+    expect(d).toMatchObject({ ask: 'rewrite', reason: 'asked for an up-to-date block before the background summary starts' });
+    expect(d.state).toMatchObject({ previousId: 'a1b2c3', issuedAt: state.issuedAt, nudges: 1, summaryRefreshAskedAt: new Date(now).toISOString() });
+    expect(d.state!.refreshAskedAt).toBeUndefined();
+    // Its block comes at 312K. Asked once only; the late point finds the block recent until it has grown by refreshGrowth.
+    const settled = decide({ gate: withSummary, state: d.state, liveTokens: 312_000, blockPresent: true });
+    expect(settled.ask).toBeNull();
+    expect(decide({ gate: withSummary, state: settled.state, liveTokens: 328_000 }).ask).toBeNull();
+    const late = decide({ gate: withSummary, state: settled.state, liveTokens: 333_000 });
+    expect(late).toMatchObject({ ask: 'rewrite', reason: 'asked for an up-to-date block near the trigger' });
+    expect(late.state!.refreshAskedAt).toBe(new Date(now).toISOString());
+    expect(decide({ gate: withSummary, state: late.state, liveTokens: 360_000, blockPresent: true }).ask).toBeNull();
+    // A block still recent at the summary point is left alone, and a summary that already asked ends it.
+    expect(decide({ gate: withSummary, state: { ...early, blockTokens: 300_000 }, liveTokens: 310_000 }).ask).toBeNull();
+    expect(decide({ gate: withSummary, state: { ...early, usedAt: '2026-11-19T11:55:00.000Z' }, liveTokens: 310_000 }).ask).toBeNull();
+    // Past the late point the near-trigger request is the one asked.
+    expect(decide({ gate: withSummary, state: early, liveTokens: 330_000 }).state!.refreshAskedAt).toBe(new Date(now).toISOString());
   });
 
   test('no second request once a compaction has asked, or when the block is still recent', () => {
@@ -1079,6 +1111,43 @@ describe('compact assist in a sandbox', () => {
       expect(second?.hookSpecificOutput.additionalContext).toContain(`<${BLOCK_TAG} id="${state.id}">`);
     });
 
+    test('0.8.4: with a 400K window, asked again just before the background summary is expected to start', () => {
+      enableInConfig();
+      writeFileSync(settingsPath, JSON.stringify({ autoCompactWindow: 400_000 }), 'utf-8');
+      const fable = { model: 'claude-fable-5-2' };
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 286_000, fable)]);
+      expect(prepareResponse(payload('PostToolBatch'), now)?.systemMessage).toContain('Asked Claude to write the compaction instructions.');
+      const firstId = loadPrepareState('fixture')!.id;
+      appendFileSync(transcript, JSON.stringify(assistantRecord(block(firstId, BODY), 288_000, fable)) + '\n', 'utf-8');
+      expect(prepareResponse(payload('PostToolBatch'), now + 60_000)).toBeNull();
+
+      // 312K: past the summary point (308K), before the late one (327K), and 24K since the block.
+      appendFileSync(transcript, JSON.stringify(assistantRecord('more work', 312_000, fable)) + '\n', 'utf-8');
+      const second = prepareResponse(payload('PostToolBatch'), now + 120_000);
+      expect(second?.systemMessage).toContain('Asked Claude to bring the compaction instructions up to date.');
+      const state = loadPrepareState('fixture')!;
+      expect(state).toMatchObject({ previousId: firstId, summaryRefreshAskedAt: new Date(now + 120_000).toISOString() });
+      expect(state.refreshAskedAt).toBeUndefined();
+      expect(second?.hookSpecificOutput?.additionalContext).toContain(`<${BLOCK_TAG} id="${state.id}">`);
+    });
+
+    test('0.8.4: the background summary share comes from ~/.claude.json', () => {
+      enableInConfig();
+      writeFileSync(settingsPath, JSON.stringify({ autoCompactWindow: 400_000 }), 'utf-8');
+      // A cached table that starts the summary late on 400K (0.06): no extra request.
+      writeFileSync(join(home, '.claude.json'), JSON.stringify({
+        cachedFeatureFlags: { tengu_amber_moleskin: { '400000': { repl: 0.06, sdk: 0.05 }, default: { repl: 0.15, sdk: 0.15 } } },
+      }), 'utf-8');
+      const fable = { model: 'claude-fable-5-2' };
+      writeTranscript(transcript, [userRecord('go'), assistantRecord('working', 286_000, fable)]);
+      prepareResponse(payload('PostToolBatch'), now);
+      const firstId = loadPrepareState('fixture')!.id;
+      appendFileSync(transcript, JSON.stringify(assistantRecord(block(firstId, BODY), 288_000, fable)) + '\n', 'utf-8');
+      expect(prepareResponse(payload('PostToolBatch'), now + 60_000)).toBeNull();
+      appendFileSync(transcript, JSON.stringify(assistantRecord('more work', 312_000, fable)) + '\n', 'utf-8');
+      expect(prepareResponse(payload('PostToolBatch'), now + 120_000)).toBeNull();
+    });
+
     test('no second request once a compaction has asked for the instructions', async () => {
       enableInConfig();
       writeFileSync(settingsPath, JSON.stringify({ autoCompactWindow: 400_000 }), 'utf-8');
@@ -1689,5 +1758,44 @@ describe('doctor: checkCompactAssist', () => {
     // Switched on in crusts' config with no hook in settings.json: nothing is running.
     expect(checkCompactAssist({}, context))
       .toMatchObject({ status: 'warn', detail: expect.stringContaining('its hooks are not in settings.json') });
+  });
+});
+
+describe('0.8.4 the request before the background summary starts', () => {
+  const config = { enabled: true };
+
+  test('backgroundSummaryShare: the exact window size, else the default, else the table as read', () => {
+    expect(backgroundSummaryShare(400_000)).toBe(0.15);
+    expect(backgroundSummaryShare(1_000_000)).toBe(0.06);
+    expect(backgroundSummaryShare(200_000)).toBe(0.15);
+    expect(BACKGROUND_SUMMARY_SHARES_AS_READ).toEqual({ '200000': 0.15, '1000000': 0.06, default: 0.15 });
+    expect(backgroundSummaryShare(400_000, { '400000': 0.1, default: 0.2 })).toBe(0.1);
+    expect(backgroundSummaryShare(500_000, { '400000': 0.1, default: 0.2 })).toBe(0.2);
+    expect(backgroundSummaryShare(500_000, { '400000': 0.1 })).toBe(0.15);
+  });
+
+  test('placed only where the summary starts before the late point and after the early one', () => {
+    const usage = { input_tokens: 1_000, output_tokens: 500, cache_creation_input_tokens: 0, cache_read_input_tokens: 99_000 };
+    const at = (autoCompactWindow: number, backgroundSummaryShares?: Record<string, number>) => resolvePrepareGate(
+      { modelId: 'claude-fable-5-2', version: '2.1.328', usage }, 100_000, undefined, config,
+      { ...DEFAULT_SETTINGS, autoCompactWindow, ...(backgroundSummaryShares ? { backgroundSummaryShares } : {}) }, []);
+    // 400K: the summary starts at (400K - 20K) * 0.85 = 323K, before the late point (327K): asked at 308K.
+    expect(at(400_000)).toMatchObject({ earlyGate: 284_000, summaryGate: 308_000, lateGate: 327_000 });
+    // 200K: it starts at 153K, after the late point (147K), which already comes first.
+    expect(at(200_000)).toMatchObject({ earlyGate: 124_000, lateGate: 147_000 });
+    expect(at(200_000).summaryGate).toBeUndefined();
+    // The whole 1M window takes its own row, 0.06: the start, 921,200, is after the late point (867K).
+    expect(at(1_000_000)).toMatchObject({ trigger: 967_000, lateGate: 867_000 });
+    expect(at(1_000_000).summaryGate).toBeUndefined();
+    // Under 200K there is no early point, so no summary point either.
+    expect(at(100_000).summaryGate).toBeUndefined();
+    // The table Claude Code caches is used and carried on the gate: a later start (0.1) puts it after the late point.
+    const read = { '200000': 0.15, '1000000': 0.06, default: 0.1 };
+    const gate = at(400_000, read);
+    expect(gate).toMatchObject({ earlyGate: 284_000, lateGate: 327_000, summaryShares: read });
+    expect(gate.summaryGate).toBeUndefined();
+    // An earlier start (0.2) brings it down to 289K; one earlier than the code default (0.25) moves the early point with it.
+    expect(at(400_000, { default: 0.2 })).toMatchObject({ earlyGate: 284_000, summaryGate: 289_000 });
+    expect(at(400_000, { default: 0.25 })).toMatchObject({ earlyGate: 265_000, summaryGate: 270_000 });
   });
 });

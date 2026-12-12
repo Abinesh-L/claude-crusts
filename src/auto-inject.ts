@@ -27,7 +27,7 @@ import { gatherConfigData, sessionProjectPath } from './analyzer.ts';
 import { classifySession, nonHumanPromptKind } from './classifier.ts';
 import { detectWaste, compactTargets } from './waste-detector.ts';
 import { loadAutoInjectConfig, loadAutocompactBufferTokens, loadCompactAssistConfig, recordInjection } from './config.ts';
-import { autocompactTrigger, AUTOCOMPACT_BUFFER_TOKENS } from './model-context.ts';
+import { autocompactTrigger, AUTOCOMPACT_BUFFER_TOKENS, compactionWindowUsage } from './model-context.ts';
 import { CRUSTS_DIR } from './calibrator.ts';
 import { CLAUDE_SETTINGS_PATH, detectCompactAssistHooks, readSettingsForEdit } from './hooks.ts';
 import { recordSessionSummary } from './session-summary.ts';
@@ -209,7 +209,10 @@ export function shouldInject(
   if (!config.enabled) return { inject: false, reason: 'disabled' };
 
   const ctx = breakdown.currentContext ?? breakdown;
-  const usage = ctx.usage_percentage;
+  // Usage and an explicit threshold are shares of the window Claude Code
+  // compacts in, as `status` and the status line show them.
+  const measured = compactionWindowUsage(breakdown);
+  const usage = measured.percent;
   const limit = breakdown.context_limit;
   // The headroom gate: within max(20K, 10% of the auto-compact window) of
   // the trigger. The margin follows the auto-compact window, not the
@@ -218,14 +221,14 @@ export function shouldInject(
   const trigger = breakdown.compaction
     ? breakdown.compaction.trigger ?? limit
     : autocompactTrigger(limit, bufferTokens);
-  const compactWindow = breakdown.compaction?.autoCompactWindow ?? limit;
+  const compactWindow = measured.window;
   const gate = trigger - Math.max(20_000, 0.10 * compactWindow);
 
   // An explicit threshold is honoured while it can still fire before the
   // trigger. When the trigger sits below it (a smaller auto-compact window,
   // a percent override), the headroom gate takes over, so a threshold of 80
   // cannot go silent on a session Claude Code compacts at 27%.
-  const thresholdTokens = (config.threshold / 100) * limit;
+  const thresholdTokens = (config.threshold / 100) * compactWindow;
   if (config.thresholdExplicit && thresholdTokens < trigger) {
     if (usage < config.threshold) {
       return { inject: false, reason: `usage ${usage.toFixed(1)}% < threshold ${config.threshold}%` };
@@ -281,7 +284,7 @@ export function buildInjectionText(
     : ` Dominant categories: ${bucketSource.slice(0, 3).map((b) => `${b.category} ${b.percentage.toFixed(0)}%`).join(', ')}.`;
 
   const lines = [
-    `[claude-crusts advisory] Context is at ${usagePercent.toFixed(1)}%.${headerTail}`,
+    `[claude-crusts advisory] Context is at ${usagePercent.toFixed(1)}%${compactionWindowUsage(breakdown).reduced ? ' of the auto-compact window' : ''}.${headerTail}`,
     ``,
     `Before responding to the user's next message, surface this compact command and ask them to run it:`,
     ``,
@@ -405,7 +408,10 @@ export function buildUserNotice(breakdown: CrustsBreakdown, usagePercent: number
   const ending = breakdown.compaction?.trigger === null
     ? 'to choose what stays before the window fills.'
     : 'to choose what stays before Claude Code compacts it.';
-  return `claude-crusts: context at ${usagePercent.toFixed(1)}% (${formatTokens(live)} of ${formatTokens(breakdown.context_limit)}). Run ${compactLine} ${ending}`;
+  // The window the percent is a share of: the auto-compact window when it is the smaller one.
+  const measured = compactionWindowUsage(breakdown);
+  const window = `${formatTokens(measured.window)}${measured.reduced ? ' auto-compact window' : ''}`;
+  return `claude-crusts: context at ${usagePercent.toFixed(1)}% (${formatTokens(live)} of ${window}). Run ${compactLine} ${ending}`;
 }
 
 /**

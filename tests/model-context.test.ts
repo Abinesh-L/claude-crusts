@@ -13,6 +13,8 @@ import {
   parseClaudeModelId,
   resolveCompactionModel,
   tunedAutoCompactWindow,
+  compactionWindowUsage,
+  describeWindowShare,
   TUNED_AUTO_WINDOW_SINCE,
   latestCacheTtl,
   modelFamily,
@@ -700,5 +702,35 @@ describe('0.8.4 the auto window is Claude Code\'s own, near 400K on current 1M m
       .toMatchObject({ autoCompactWindow: 200_000, windowSource: 'default', trigger: 167_000 });
     expect(resolveCompactionModel(1_000_000, 'claude-fable-5-2', 0, base, '1h', '2.1.320'))
       .toMatchObject({ autoCompactWindow: 1_000_000, windowSource: 'default', trigger: 967_000 });
+  });
+});
+
+describe('0.8.4 compactionWindowUsage', () => {
+  const tuned = { trigger: 367_000, autoCompactWindow: 400_000, windowSource: 'tuned' as const, bufferTokens: 33_000 };
+  const idle = { enabled: false, minTokens: 200_000, afterMinutes: 54, cacheTtl: 'unknown' as const, applies: false };
+
+  test('measures the live window against the auto-compact window when it is the smaller one', () => {
+    const usage = compactionWindowUsage({ context_limit: 1_000_000, total_tokens: 290_000, compaction: { ...tuned, idle } });
+    expect(usage).toEqual({ tokens: 290_000, window: 400_000, percent: 72.5, reduced: true });
+    expect(describeWindowShare(usage)).toBe('72.5% of 400K');
+    expect(describeWindowShare(usage, 0)).toBe('73% of 400K');
+  });
+
+  test('the post-compaction slice is the live window', () => {
+    const usage = compactionWindowUsage({
+      context_limit: 1_000_000, total_tokens: 3_000_000, compaction: { ...tuned, idle },
+      currentContext: { total_tokens: 100_000 } as never,
+    });
+    expect(usage.percent).toBe(25);
+  });
+
+  test('the whole window when auto-compaction is off, there is no compaction model, or the windows match', () => {
+    const off = compactionWindowUsage({ context_limit: 1_000_000, total_tokens: 290_000, compaction: { ...tuned, trigger: null, windowSource: 'disabled', idle } });
+    expect(off).toMatchObject({ tokens: 290_000, window: 1_000_000, reduced: false });
+    expect(off.percent).toBeCloseTo(29, 10);
+    expect(describeWindowShare(off)).toBe('29.0%');
+    expect(compactionWindowUsage({ context_limit: 200_000, total_tokens: 100_000 })).toMatchObject({ window: 200_000, percent: 50, reduced: false });
+    const whole = { trigger: 167_000, autoCompactWindow: 200_000, windowSource: 'default' as const, bufferTokens: 33_000, idle };
+    expect(compactionWindowUsage({ context_limit: 200_000, total_tokens: 100_000, compaction: whole }).reduced).toBe(false);
   });
 });

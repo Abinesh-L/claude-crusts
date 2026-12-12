@@ -30,6 +30,7 @@ import {
   readSettingsModels,
   readCompactionSettings,
   readTunedAutoCompactWindows,
+  readBackgroundSummaryShares,
   collectObservedMcpServers,
   parseAutoCompactWindowVariable,
 } from '../src/scanner.ts';
@@ -1121,6 +1122,35 @@ describe("0.8.4 Claude Code's own auto windows from ~/.claude.json", () => {
       expect(readCompactionSettings(undefined, {}).tunedAutoCompactWindows).toBeUndefined();
       claudeJson(home, { cachedFeatureFlags: flag({ 'claude-fable-5-2': 400_000 }) });
       expect(readCompactionSettings(undefined, {}).tunedAutoCompactWindows).toEqual({ 'claude-fable-5-2': 400_000 });
+    });
+  });
+
+  /** The background summary shares as Claude Code caches them. */
+  const shares = (table: unknown) => ({ tengu_amber_moleskin: table });
+
+  test('reads the interactive background summary shares, from either store', () => {
+    withTempHome((home) => {
+      const table = { '200000': { repl: 0.15, sdk: 0.15 }, '1000000': { repl: 0.06, sdk: 0.05 }, default: { repl: 0.15, sdk: 0.15 } };
+      const expected = { '200000': 0.15, '1000000': 0.06, default: 0.15 };
+      expect(readBackgroundSummaryShares(claudeJson(home, { cachedFeatureFlags: shares(table) }))).toEqual(expected);
+      expect(readBackgroundSummaryShares(claudeJson(home, { cachedGrowthBookFeatures: shares(table) }))).toEqual(expected);
+      // Both tables come from one read of the file.
+      claudeJson(home, { cachedFeatureFlags: { ...shares(table), ...flag({ 'claude-fable-5-2': 400_000 }) } });
+      expect(readCompactionSettings(undefined, {})).toMatchObject({
+        tunedAutoCompactWindows: { 'claude-fable-5-2': 400_000 }, backgroundSummaryShares: expected,
+      });
+    });
+  });
+
+  test('values out of range or of the wrong kind are left out; no usable value is no table', () => {
+    withTempHome((home) => {
+      const odd = { a: { repl: 0.1 }, b: { repl: 1.5 }, c: { repl: -0.1 }, d: { repl: '0.1' }, e: 0.1, f: { sdk: 0.1 } };
+      expect(readBackgroundSummaryShares(claudeJson(home, { cachedFeatureFlags: shares(odd) }))).toEqual({ a: 0.1 });
+      expect(readBackgroundSummaryShares(claudeJson(home, { cachedFeatureFlags: shares({ e: 0.1 }) }))).toBeUndefined();
+      expect(readBackgroundSummaryShares(claudeJson(home, { cachedFeatureFlags: shares([0.1]) }))).toBeUndefined();
+      expect(readBackgroundSummaryShares(claudeJson(home, { cachedFeatureFlags: { other: true } }))).toBeUndefined();
+      expect(readBackgroundSummaryShares(join(home, 'missing.json'))).toBeUndefined();
+      expect(readCompactionSettings(undefined, {}).backgroundSummaryShares).toBeUndefined();
     });
   });
 });

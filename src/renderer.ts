@@ -28,7 +28,7 @@ import type {
   TrendSummary,
 } from './types.ts';
 import type { LostAnalysis, CompactionLoss, LostItem } from './lost-detector.ts';
-import { autocompactTrigger } from './model-context.ts';
+import { autocompactTrigger, compactionWindowUsage } from './model-context.ts';
 import { loadAutocompactBufferTokens } from './config.ts';
 import { countAnalyzedMessages } from './classifier.ts';
 
@@ -228,6 +228,14 @@ export function renderAnalysis(
   const usageStr = hc(`${usagePct}%`);
   console.log(chalk.bold('\u2551') + `  TOTAL: ${primaryTotal.toLocaleString()} / ${breakdown.context_limit.toLocaleString()} tokens (${usageStr})`.padEnd(62 + (usageStr.length - usagePct.length - 1)) + chalk.bold('\u2551'));
   console.log(chalk.bold('\u2551') + `  FREE:  ${primaryFree.toLocaleString()} tokens`.padEnd(62) + chalk.bold('\u2551'));
+  // Health reads the share of the auto-compact window: name it when it is
+  // smaller than the model's window, so a red 29% is not a puzzle.
+  const usage = compactionWindowUsage(breakdown);
+  if (usage.reduced && breakdown.compaction?.trigger != null) {
+    const share = `${usage.percent.toFixed(1)}%`;
+    const compacts = `  COMPACTS AT: ~${breakdown.compaction.trigger.toLocaleString()} (${hc(share)} of the ${Math.round(usage.window / 1000)}K window)`;
+    console.log(chalk.bold('\u2551') + compacts.padEnd(62 + (hc(share).length - share.length)) + chalk.bold('\u2551'));
+  }
   console.log(chalk.bold('\u2551') + ' '.repeat(62) + chalk.bold('\u2551'));
 
   // Session lifetime summary (if compacted, show as secondary info).

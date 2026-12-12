@@ -13,7 +13,8 @@ import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { join, resolve } from 'path';
 import { tmpdir } from 'os';
-import { installStatusline, uninstallStatusline, statuslineStatus, STATUSLINE_COMMAND } from '../src/statusline.ts';
+import { installStatusline, uninstallStatusline, statuslineStatus, STATUSLINE_COMMAND, renderStatusline } from '../src/statusline.ts';
+import type { CrustsBreakdown } from '../src/types.ts';
 
 /**
  * Run a function and return what it printed with console.log, uncoloured.
@@ -217,5 +218,24 @@ describe('statusline install / uninstall on a temp settings.json', () => {
     expect(readSettingsFile().statusLine).toEqual({ type: 'command', command: STATUSLINE_COMMAND, padding: 0 });
     expect(printed(() => uninstallStatusline(settingsPath))).toContain('CRUSTS statusline removed.');
     expect(readSettingsFile()).toEqual({});
+  });
+});
+
+describe('0.8.4 renderStatusline counts against the auto-compact window', () => {
+  /** A 1M-model breakdown at `live` tokens that compacts in a 400K window (or not at all). */
+  const at = (live: number, trigger: number | null = 367_000) => ({
+    context_limit: 1_000_000,
+    total_tokens: live,
+    usage_percentage: live / 10_000,
+    compaction: { trigger, autoCompactWindow: 400_000, windowSource: trigger === null ? 'disabled' : 'tuned', bufferTokens: 33_000 },
+  }) as unknown as CrustsBreakdown;
+  /** The line without colour codes. */
+  const plain = (text: string) => text.replace(/\u001b\[[0-9;]*m/g, '');
+
+  test('the percent is the share of the 400K window, as Claude Code shows it since 2.1.336', () => {
+    expect(plain(renderStatusline(at(290_000)))).toContain('73%');
+    expect(plain(renderStatusline(at(150_000)))).toContain('38%');
+    // Auto-compaction off: the whole window.
+    expect(plain(renderStatusline(at(290_000, null)))).toContain('29%');
   });
 });

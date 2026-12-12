@@ -41,6 +41,7 @@ import { analyzeLostContent } from './lost-detector.ts';
 import { compareSessions } from './comparator.ts';
 import { loadTrendHistory, summarizeTrend } from './trend.ts';
 import { generateFixPrompts } from './recommender.ts';
+import { compactionWindowUsage, describeWindowShare } from './model-context.ts';
 import {
   renderAnalysis,
   renderTimeline,
@@ -373,15 +374,14 @@ export async function executeCommand(input: string, state: TuiState): Promise<bo
     case 'status': {
       if (!(await ensureAnalysis(state))) return true;
       const r = state.result!;
-      const view = r.breakdown.currentContext ?? {
-        usage_percentage: r.breakdown.usage_percentage,
-      };
-      const pct = view.usage_percentage;
+      // Against the window Claude Code compacts in, as `status` measures it.
+      const usage = compactionWindowUsage(r.breakdown);
+      const pct = usage.percent;
       const msgCount = r.messageCount;
       const compCount = r.breakdown.compactionEvents.length;
       const healthLabel = pct < 50 ? 'healthy' : pct < 70 ? 'warming' : pct < 85 ? 'hot' : 'critical';
       const color = pct < 50 ? chalk.green : pct < 70 ? chalk.yellow : pct < 85 ? chalk.red : chalk.bgRed.white;
-      console.log(color(`  CRUSTS: ${pct.toFixed(1)}% (${healthLabel}) | ${msgCount} msgs | ${compCount} compaction${compCount === 1 ? '' : 's'}`));
+      console.log(color(`  CRUSTS: ${describeWindowShare(usage)} (${healthLabel}) | ${msgCount} msgs | ${compCount} compaction${compCount === 1 ? '' : 's'}`));
       return true;
     }
 

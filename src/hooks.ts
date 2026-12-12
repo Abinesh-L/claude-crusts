@@ -31,6 +31,7 @@ import { discoverSessions, parseSession, collectObservedMcpServers } from './sca
 import { gatherConfigData, sessionProjectPath } from './analyzer.ts';
 import { classifySession, countAnalyzedMessages } from './classifier.ts';
 import { getContextHealth } from './recommender.ts';
+import { compactionWindowUsage, describeWindowShare } from './model-context.ts';
 import { compareVersions } from './built-in-tools.ts';
 import type { ContextHealth, CrustsBreakdown } from './types.ts';
 
@@ -703,13 +704,16 @@ export interface StatusSummary {
  * @returns Usage percent, health label and the plain line
  */
 export function summarizeStatus(breakdown: CrustsBreakdown): StatusSummary {
-  const usagePercent = (breakdown.currentContext ?? breakdown).usage_percentage;
+  // Against the window Claude Code compacts in; "of 400K" names it when it is
+  // smaller than the model's whole window.
+  const usage = compactionWindowUsage(breakdown);
+  const usagePercent = usage.percent;
   const health = getContextHealth(usagePercent);
   // Analyzed (non-attachment) rows only, so the one-liner agrees with
   // `analyze` on the same session (M11 exclusion rule).
   const msgCount = countAnalyzedMessages(breakdown.messages);
   const compCount = breakdown.compactionEvents.length;
-  const line = `CRUSTS: ${usagePercent.toFixed(1)}% (${health}) | ${msgCount} msgs | ${compCount} compaction${compCount === 1 ? '' : 's'}`;
+  const line = `CRUSTS: ${describeWindowShare(usage)} (${health}) | ${msgCount} msgs | ${compCount} compaction${compCount === 1 ? '' : 's'}`;
   return { usagePercent, health, line };
 }
 

@@ -42,8 +42,14 @@
  * window that was asked at the early point gets one more request at the
  * late point, for an up-to-date block, when the first block was written,
  * no compaction or background summary has asked for the instructions since,
- * and the window has grown. When the first request went unanswered, nothing
- * more is asked near the trigger.
+ * and the window has grown. Since 0.8.4 it also gets one shortly before the
+ * expected start of the background summary (the share Claude Code caches
+ * for the window, else BACKGROUND_SUMMARY_SHARES_AS_READ) when that start
+ * comes before the late point,
+ * under the same conditions: on the 400K `auto` window the summary starts
+ * at about 323K, after the early point (284K) and before the late one
+ * (327K), so the request comes at 308K. When the first request went
+ * unanswered, nothing more is asked near the trigger.
  *
  * When Claude Code compacts stays its own decision (`/autocompact`, the
  * `autoCompactWindow` setting). crusts never runs `/compact`, never blocks a
@@ -175,6 +181,31 @@ const BACKGROUND_OUTPUT_HEADROOM_TOKENS = 20_000;
  * in 2.1.329. Anthropic can set another value from its servers.
  */
 export const BACKGROUND_SUMMARY_SHARE = 0.2;
+
+/**
+ * Claude Code's background summary shares (the interactive values of its
+ * cached `tengu_amber_moleskin` flag) as read on the author's machine on
+ * 2026-11-21 and 2026-12-10, used when `~/.claude.json` gives none. The
+ * `default` 0.15 puts the start on a 400K window at 323,000; 44 of the 49
+ * hand-overs logged there from 2026-12-03 to 2026-12-10 came between
+ * 317,949 and 330,320 tokens.
+ */
+export const BACKGROUND_SUMMARY_SHARES_AS_READ: Readonly<Record<string, number>> = {
+  '200000': 0.15,
+  '1000000': 0.06,
+  default: 0.15,
+};
+
+/**
+ * How far before the expected start of a background summary an up-to-date
+ * block is asked for: `max(SUMMARY_REFRESH_MIN_TOKENS, SUMMARY_REFRESH_SHARE
+ * of the window)` (the hands-on researcher's proposal of 2026-11-21, which
+ * expected a block about 8K to 11K tokens old at hand-over).
+ */
+export const SUMMARY_REFRESH_MIN_TOKENS = 15_000;
+
+/** See SUMMARY_REFRESH_MIN_TOKENS */
+export const SUMMARY_REFRESH_SHARE = 0.03;
 
 /** First read from the end of the transcript, in bytes; grows four-fold */
 const TAIL_CHUNK_BYTES = 256 * 1024;
@@ -318,6 +349,8 @@ export interface PrepareState {
   blockTokens?: number;
   /** When Claude was asked to write the block again near the trigger (ISO) */
   refreshAskedAt?: string;
+  /** When Claude was asked to write the block again just before the expected start of a background summary (ISO) */
+  summaryRefreshAskedAt?: string;
   /** When a compaction, or a background summary, last asked for its instructions in this window (ISO) */
   usedAt?: string;
 }
@@ -359,6 +392,7 @@ export function loadPrepareState(sessionId: string): PrepareState | null {
       ...(typeof o.blockSeenAt === 'string' ? { blockSeenAt: o.blockSeenAt } : {}),
       ...(typeof o.blockTokens === 'number' ? { blockTokens: o.blockTokens } : {}),
       ...(typeof o.refreshAskedAt === 'string' ? { refreshAskedAt: o.refreshAskedAt } : {}),
+      ...(typeof o.summaryRefreshAskedAt === 'string' ? { summaryRefreshAskedAt: o.summaryRefreshAskedAt } : {}),
       ...(typeof o.usedAt === 'string' ? { usedAt: o.usedAt } : {}),
     };
   } catch {
@@ -1063,6 +1097,17 @@ export interface PrepareGate {
   lateGate: number;
   /** Growth since the first block, in tokens, from which a new one is worth asking for */
   refreshGrowth: number;
+  /**
+   * Token level, shortly before a background summary is expected to start,
+   * from which an up-to-date block is asked for once, when the first block
+   * is older by `refreshGrowth` and nothing has asked for the instructions
+   * yet. Absent when the summary is expected after the late point (200K and
+   * 1M windows: the late request already comes first) or when the early
+   * point is already that close to it.
+   */
+  summaryGate?: number;
+  /** Claude Code's background summary shares the points were placed with (see `backgroundSummaryShare`) */
+  summaryShares?: Record<string, number>;
   /** The auto-compact window the points were placed for (default: `limit`) */
   window?: number;
   /** The headroom buffer below that window (default: AUTOCOMPACT_BUFFER_TOKENS) */
@@ -1076,20 +1121,45 @@ export interface PrepareGate {
 }
 
 /**
+ * The share of the window (less 20K) before its end at which Claude Code
+ * starts a background summary for a window of this size.
+ *
+ * Claude Code's cached table is keyed by window size, with a `default`.
+ * Which size it looks up is not documented; the auto-compact window fits the
+ * author's log (a 400K window on a 1M model: hand-overs around 323,000, the
+ * `default` 0.15, not the 1M row's 0.06, which would put them at 357,200).
+ * That reading is crusts' own.
+ *
+ * @param window - The auto-compact window, in tokens
+ * @param shares - The cached table (see `CompactionSettings.backgroundSummaryShares`; default: BACKGROUND_SUMMARY_SHARES_AS_READ)
+ * @returns The share
+ */
+export function backgroundSummaryShare(
+  window: number,
+  shares: Readonly<Record<string, number>> = BACKGROUND_SUMMARY_SHARES_AS_READ,
+): number {
+  return shares[String(window)] ?? shares.default ?? BACKGROUND_SUMMARY_SHARES_AS_READ.default!;
+}
+
+/**
  * Place the request points before a compaction point.
  *
  * The late point comes the margin before the trigger: by default `max(20K,
  * 10% of the auto-compact window)`, never more than half the trigger. The
  * early point is the earliest start of a background summary, `(window -
- * 20K) * (1 - BACKGROUND_SUMMARY_SHARE)` and never past the trigger, less
- * `max(20K, 5% of the window)`, for windows of BACKGROUND_SUMMARY_MIN_WINDOW
- * and up.
+ * 20K) * (1 - share)` with the larger of BACKGROUND_SUMMARY_SHARE and the
+ * window's share, never past the trigger, less `max(20K, 5% of the
+ * window)`, for windows of BACKGROUND_SUMMARY_MIN_WINDOW and up. When the
+ * start the window's own share gives (`backgroundSummaryShare`) comes
+ * before the late point, the summary point comes `max(15K, 3% of the
+ * window)` before that start, if that is after the early point.
  *
  * @param limit - The context window, in tokens
  * @param trigger - Token level at which Claude Code compacts
  * @param window - The auto-compact window
  * @param bufferTokens - The headroom buffer below that window
  * @param config - Compact assist configuration
+ * @param shares - Claude Code's background summary shares, when read
  * @returns The request points
  */
 function placeRequestPoints(
@@ -1098,20 +1168,29 @@ function placeRequestPoints(
   window: number,
   bufferTokens: number,
   config: CompactAssistConfig,
+  shares?: Record<string, number>,
 ): PrepareGate {
   const margin = Math.min(config.marginTokens ?? Math.max(20_000, 0.10 * window), trigger * MAX_MARGIN_SHARE);
   const lateGate = Math.round(trigger - margin);
 
   let earlyGate: number | null = null;
+  let summaryGate: number | undefined;
   if (window >= BACKGROUND_SUMMARY_MIN_WINDOW) {
-    const earliestStart = Math.min(
-      (window - BACKGROUND_OUTPUT_HEADROOM_TOKENS) * (1 - BACKGROUND_SUMMARY_SHARE),
-      trigger,
-    );
+    const share = backgroundSummaryShare(window, shares);
+    const headroomed = window - BACKGROUND_OUTPUT_HEADROOM_TOKENS;
+    const earliestStart = Math.min(headroomed * (1 - Math.max(BACKGROUND_SUMMARY_SHARE, share)), trigger);
     const early = Math.round(earliestStart - Math.max(20_000, 0.05 * window));
     if (early > 0 && early < lateGate) earlyGate = early;
+    const expectedStart = Math.min(headroomed * (1 - share), trigger);
+    const before = Math.round(expectedStart - Math.max(SUMMARY_REFRESH_MIN_TOKENS, SUMMARY_REFRESH_SHARE * window));
+    if (earlyGate !== null && expectedStart < lateGate && before > earlyGate) summaryGate = before;
   }
-  return { limit, trigger, earlyGate, lateGate, refreshGrowth: Math.round(margin / 2), window, bufferTokens };
+  return {
+    limit, trigger, earlyGate, lateGate, refreshGrowth: Math.round(margin / 2),
+    ...(summaryGate !== undefined ? { summaryGate } : {}),
+    ...(shares ? { summaryShares: shares } : {}),
+    window, bufferTokens,
+  };
 }
 
 /**
@@ -1146,7 +1225,7 @@ export function withObservedCompaction(
   if (gate.trigger - observed.preTokens <= gate.trigger - gate.lateGate) return gate;
   const bufferTokens = gate.bufferTokens ?? AUTOCOMPACT_BUFFER_TOKENS;
   const window = Math.min(gate.window ?? gate.limit, observed.preTokens + bufferTokens);
-  return { ...placeRequestPoints(gate.limit, observed.preTokens, window, bufferTokens, config), observedAt: observed.at };
+  return { ...placeRequestPoints(gate.limit, observed.preTokens, window, bufferTokens, config, gate.summaryShares), observedAt: observed.at };
 }
 
 /**
@@ -1188,7 +1267,7 @@ export function resolvePrepareGate(
   }).limit;
   const model = resolveCompactionModel(limit, tail.modelId, liveTokens, settings, 'unknown', tail.version);
   if (model.trigger === null) return null;
-  return placeRequestPoints(limit, model.trigger, model.autoCompactWindow, model.bufferTokens, config);
+  return placeRequestPoints(limit, model.trigger, model.autoCompactWindow, model.bufferTokens, config, settings.backgroundSummaryShares);
 }
 
 /** What the prepare hook does on one run. */
@@ -1216,7 +1295,11 @@ export interface PrepareDecision {
  * instructions yet and the window has grown by `refreshGrowth` since the
  * block: without a background summary the first block would be out of date
  * by the time the compaction reads it. The earlier block serves until the
- * new one is written.
+ * new one is written. A window with a summary point (`summaryGate`) gets
+ * one such request there as well, under the same conditions, so a
+ * background summary that starts before the late point reads a block about
+ * `max(15K, 3% of the window)` old rather than one from the early point;
+ * the late request still follows when nothing has asked by then.
  *
  * When the compaction point is higher than the one the latest request was
  * placed for, by `refreshGrowth` or more, the requests start over for the
@@ -1289,9 +1372,11 @@ export function decidePrepare(input: {
 
   if (state.blockSeenAt) {
     const grown = liveTokens - (state.blockTokens ?? liveTokens);
-    const refresh = gate.earlyGate !== null && !state.usedAt && !state.refreshAskedAt
-      && liveTokens >= gate.lateGate && grown >= gate.refreshGrowth;
-    if (!refresh) return { ask: null, state, reason: 'instructions written' };
+    const mayRefresh = gate.earlyGate !== null && !state.usedAt && !state.refreshAskedAt && grown >= gate.refreshGrowth;
+    const nearTrigger = mayRefresh && liveTokens >= gate.lateGate;
+    const beforeSummary = mayRefresh && !nearTrigger && gate.summaryGate !== undefined
+      && !state.summaryRefreshAskedAt && liveTokens >= gate.summaryGate;
+    if (!nearTrigger && !beforeSummary) return { ask: null, state, reason: 'instructions written' };
     return {
       ask: 'rewrite',
       state: {
@@ -1300,9 +1385,11 @@ export function decidePrepare(input: {
         issuedAt: state.issuedAt,
         tokens: Math.max(state.tokens, measured),
         ...first,
-        refreshAskedAt: stamp,
+        ...(nearTrigger ? { refreshAskedAt: stamp } : { summaryRefreshAskedAt: stamp }),
       },
-      reason: 'asked for an up-to-date block near the trigger',
+      reason: nearTrigger
+        ? 'asked for an up-to-date block near the trigger'
+        : 'asked for an up-to-date block before the background summary starts',
     };
   }
   if (state.nudges >= MAX_NUDGES_PER_WINDOW) {

@@ -12,6 +12,7 @@ import { parseSession } from './scanner.ts';
 import { classifySession, countAnalyzedMessages } from './classifier.ts';
 import { detectWaste } from './waste-detector.ts';
 import { generateRecommendations } from './recommender.ts';
+import { compactionWindowUsage } from './model-context.ts';
 import { gatherConfigData } from './analyzer.ts';
 import type {
   AnalysisResult,
@@ -199,7 +200,9 @@ function renderDashboard(
   // Use current context if compacted, otherwise full
   const hasCompaction = breakdown.compactionEvents.length > 0 && breakdown.currentContext;
   const total = hasCompaction ? breakdown.currentContext!.total_tokens : breakdown.total_tokens;
-  const pct = hasCompaction ? breakdown.currentContext!.usage_percentage : breakdown.usage_percentage;
+  // The bar fills toward the window Claude Code compacts in.
+  const usage = compactionWindowUsage(breakdown);
+  const pct = usage.percent;
   const buckets = hasCompaction ? breakdown.currentContext!.buckets : breakdown.buckets;
 
   // Clear screen
@@ -213,11 +216,11 @@ function renderDashboard(
 
   // Usage bar
   const barWidth = 40;
-  const filled = Math.round((pct / 100) * barWidth);
+  const filled = Math.min(barWidth, Math.round((pct / 100) * barWidth));
   const empty = barWidth - filled;
   const barColor = pct >= 85 ? chalk.red : pct >= 70 ? chalk.yellow : chalk.green;
   const bar = barColor('\u2588'.repeat(filled)) + chalk.dim('\u2591'.repeat(empty));
-  console.log(`  ${bar} ${hc(`${pct.toFixed(1)}%`)} (${total.toLocaleString()} / ${breakdown.context_limit.toLocaleString()})`);
+  console.log(`  ${bar} ${hc(`${pct.toFixed(1)}%`)} (${total.toLocaleString()} / ${usage.window.toLocaleString()}${usage.reduced ? ' auto-compact window' : ''})`);
 
   // Inline compaction line — only if one happened during this watch session
   if (lastWatchCompaction) {
@@ -340,7 +343,7 @@ async function renderExitSummary(
   const breakdown = classifySession(messages, configData);
   const hasCompaction = breakdown.compactionEvents.length > 0 && breakdown.currentContext;
   const total = hasCompaction ? breakdown.currentContext!.total_tokens : breakdown.total_tokens;
-  const pct = hasCompaction ? breakdown.currentContext!.usage_percentage : breakdown.usage_percentage;
+  const usage = compactionWindowUsage(breakdown);
 
   const endMessageCount = countAnalyzedMessages(breakdown.messages);
   const observed = endMessageCount - startMessageCount;
@@ -351,7 +354,7 @@ async function renderExitSummary(
   console.log(`  Session: ${session.id.slice(0, 8)}`);
   console.log(`  Messages observed: ${observed >= 0 ? `+${observed}` : observed} (${startMessageCount} → ${endMessageCount})`);
   console.log(`  Compaction events during watch: ${watchCompactionCount}`);
-  console.log(`  Final context usage: ${total.toLocaleString()} / ${breakdown.context_limit.toLocaleString()} (${pct.toFixed(1)}%)`);
+  console.log(`  Final context usage: ${total.toLocaleString()} / ${usage.window.toLocaleString()}${usage.reduced ? ' auto-compact window' : ''} (${usage.percent.toFixed(1)}%)`);
   console.log();
 }
 
